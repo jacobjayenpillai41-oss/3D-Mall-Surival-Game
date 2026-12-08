@@ -1,0 +1,6 @@
+{
+  "name": "Atrium 7 — 3D Mall Survival",
+  "description": "A 3D third-person Roblox-style mall survival game across 7 days and 10 color-coded stores with modular low-poly meshes, melee & ranged combat, aggro mechanics, store guardians, and roaming atrium NPCs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

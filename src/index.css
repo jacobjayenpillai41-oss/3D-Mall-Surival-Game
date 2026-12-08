@@ -1,0 +1,151 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #0b0e13;
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+/* Condensed uppercase tactical display headers */
+.font-display {
+  font-family: 'Barlow Condensed', system-ui, sans-serif;
+  letter-spacing: 0.04em;
+}
+
+/* Tabular monospace telemetry, timers, and keycaps */
+.font-mono-num {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Live gameplay HUD surface: sharp charcoal with ZERO backdrop-filter blur for 100+ FPS */
+.tactical-hud {
+  background-color: rgba(14, 17, 22, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+/* Paused / full-screen modal backdrop surface: frosted dark glass (only used when paused or on overlays) */
+.tactical-glass-modal {
+  background-color: rgba(12, 15, 20, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+/* Left-to-right dark fade strip for compact Core Quad cards (zero blur) */
+.tactical-quad-fade {
+  background: linear-gradient(
+    90deg,
+    rgba(14, 17, 22, 0.9) 0%,
+    rgba(14, 17, 22, 0.62) 68%,
+    rgba(14, 17, 22, 0.08) 100%
+  );
+}
+
+.tactical-quad-fade-downed {
+  background: linear-gradient(
+    90deg,
+    rgba(69, 10, 10, 0.92) 0%,
+    rgba(69, 10, 10, 0.65) 70%,
+    rgba(69, 10, 10, 0.12) 100%
+  );
+}
+
+/* 3D-styled square tactile keycap button */
+.tactical-keycap {
+  background-color: rgba(20, 24, 31, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-bottom: 3px solid rgba(255, 255, 255, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.tactical-keycap:active:not(:disabled) {
+  transform: translateY(1px);
+  border-bottom-width: 1px;
+}
+
+/* Custom crisp dark range slider for Settings menu */
+input[type='range'].tactical-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.12);
+  outline: none;
+}
+
+input[type='range'].tactical-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: #f59e0b;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+}
+
+input[type='range'].tactical-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: #f59e0b;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+}
+
+@keyframes floatUpFade {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  25% {
+    opacity: 1;
+    transform: translate(-50%, -14px) scale(1.1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -44px) scale(0.92);
+  }
+}
+
+.damage-popup-anim {
+  animation: floatUpFade 0.85s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes aggroPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.aggro-pulse-anim {
+  animation: aggroPulse 1.15s ease-in-out infinite;
+}
+
+/* Subtle crimson diagonal hazard stripes for Overrun Debrief header */
+.tactical-hazard-stripes {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(239, 68, 68, 0.16) 0px,
+    rgba(239, 68, 68, 0.16) 10px,
+    rgba(12, 15, 20, 0) 10px,
+    rgba(12, 15, 20, 0) 20px
+  );
+}
+
