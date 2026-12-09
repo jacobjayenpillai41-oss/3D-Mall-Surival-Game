@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   Brain,
   Camera,
@@ -16,8 +17,15 @@ import {
 } from 'lucide-react';
 import { useGameStore, type GfxMode } from '../store/useGameStore';
 import { playLootChime, syncAudioVolume, unlockAudio } from '../audio/sfx';
+import {
+  CREATOR_GITHUB_URL,
+  CREATOR_YOUTUBE_URL,
+  GitHubGlyph,
+  YouTubeGlyph,
+} from './GameModals';
 
 export function SettingsPauseModal() {
+  const [showSandboxTools, setShowSandboxTools] = useState(false);
   const status = useGameStore((s) => s.status);
   const isSettingsOpen = useGameStore((s) => s.isSettingsOpen);
   const closeSettings = useGameStore((s) => s.closeSettings);
@@ -315,120 +323,163 @@ export function SettingsPauseModal() {
             </div>
           </section>
 
-          {/* 4. DEV / TESTING TOOLS (In-Run Only) */}
+          {/* 4. SANDBOX / DEV TOOLS (In-Run Only, Default OFF for Public Release) */}
           {isPlaying && (
             <>
               <div className="border-t border-white/10" />
               <section className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-2 font-display text-sm font-bold uppercase text-red-400">
-                    <Wrench className="w-3.5 h-3.5" />
-                    Dev & Rescue Testing Tools
-                  </span>
-                  <span className="text-[10px] font-mono-num text-slate-400">
-                    Auto-resumes on trigger
-                  </span>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <span className="inline-flex items-center gap-2 font-display text-sm font-bold uppercase text-slate-200">
+                      <Wrench className="w-3.5 h-3.5 text-amber-400" />
+                      Show Sandbox / Dev Tools
+                    </span>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      Optional rescue & Day 7 extraction test triggers
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={showSandboxTools}
+                    onClick={() => setShowSandboxTools((v) => !v)}
+                    className={`px-3 py-1.5 rounded-md font-mono-num text-[11px] font-bold border transition-colors cursor-pointer shrink-0 ${
+                      showSandboxTools
+                        ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                        : 'bg-white/[0.04] border-white/12 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {showSandboxTools ? 'ON' : 'OFF'}
+                  </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {!anyCoreAlive && anyCoreDead ? (
+                {showSandboxTools && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    {!anyCoreAlive && anyCoreDead ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerTestRespawnAlly();
+                          closeSettings();
+                        }}
+                        className="flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-500/50 text-xs font-semibold text-emerald-200 transition-colors cursor-pointer"
+                      >
+                        <UserCheck className="w-4 h-4 text-emerald-400" />
+                        <span>Respawn Core Allies</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!anyCoreAlive}
+                        onClick={() => {
+                          triggerTestDownAlly();
+                          closeSettings();
+                        }}
+                        className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors ${
+                          !anyCoreAlive
+                            ? 'bg-red-950/50 border-red-500/30 text-red-400/60 cursor-not-allowed'
+                            : 'bg-white/[0.04] hover:bg-red-500/20 border-white/12 hover:border-red-500/50 text-slate-200 cursor-pointer'
+                        }`}
+                      >
+                        <UserX className="w-4 h-4 text-red-400" />
+                        <span>Test: Down Ally</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
+                      disabled={playerDowned}
                       onClick={() => {
-                        triggerTestRespawnAlly();
-                        closeSettings();
-                      }}
-                      className="flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-500/50 text-xs font-semibold text-emerald-200 transition-colors cursor-pointer"
-                    >
-                      <UserCheck className="w-4 h-4 text-emerald-400" />
-                      <span>Respawn Core Allies</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={!anyCoreAlive}
-                      onClick={() => {
-                        triggerTestDownAlly();
+                        triggerTestDownSelf();
                         closeSettings();
                       }}
                       className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors ${
-                        !anyCoreAlive
+                        playerDowned
                           ? 'bg-red-950/50 border-red-500/30 text-red-400/60 cursor-not-allowed'
                           : 'bg-white/[0.04] hover:bg-red-500/20 border-white/12 hover:border-red-500/50 text-slate-200 cursor-pointer'
                       }`}
                     >
-                      <UserX className="w-4 h-4 text-red-400" />
-                      <span>Test: Down Ally</span>
+                      <Skull className="w-4 h-4 text-red-400" />
+                      <span>{playerDowned ? 'Player Already Downed' : 'Test: Down Self'}</span>
                     </button>
-                  )}
 
-                  <button
-                    type="button"
-                    disabled={playerDowned}
-                    onClick={() => {
-                      triggerTestDownSelf();
-                      closeSettings();
-                    }}
-                    className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors ${
-                      playerDowned
-                        ? 'bg-red-950/50 border-red-500/30 text-red-400/60 cursor-not-allowed'
-                        : 'bg-white/[0.04] hover:bg-red-500/20 border-white/12 hover:border-red-500/50 text-slate-200 cursor-pointer'
-                    }`}
-                  >
-                    <Skull className="w-4 h-4 text-red-400" />
-                    <span>{playerDowned ? 'Player Already Downed' : 'Test: Down Self'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      jumpToDay7Extraction();
-                      playLootChime();
-                    }}
-                    className="sm:col-span-2 flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg bg-emerald-500/16 hover:bg-emerald-500/28 border border-emerald-500/50 text-xs font-semibold text-emerald-200 transition-colors cursor-pointer"
-                  >
-                    <Radio className="w-4 h-4 text-emerald-400" />
-                    <span>Test: Jump to Day 7 Extraction (Unlock Floor 1 Zone)</span>
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        jumpToDay7Extraction();
+                        playLootChime();
+                      }}
+                      className="sm:col-span-2 flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg bg-emerald-500/16 hover:bg-emerald-500/28 border border-emerald-500/50 text-xs font-semibold text-emerald-200 transition-colors cursor-pointer"
+                    >
+                      <Radio className="w-4 h-4 text-emerald-400" />
+                      <span>Test: Jump to Day 7 Extraction (Unlock Floor 1 Zone)</span>
+                    </button>
+                  </div>
+                )}
               </section>
             </>
           )}
         </div>
 
-        {/* Footer Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-white/12 bg-black/25">
-          {isPlaying ? (
-            <>
-              <button
-                type="button"
-                onClick={returnToTitle}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-white/[0.04] hover:bg-red-500/20 border border-white/12 hover:border-red-500/45 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5 text-red-400" />
-                Return to Menu
-              </button>
+        {/* Footer Actions + Creator Socials */}
+        <div className="px-6 py-3.5 border-t border-white/12 bg-black/25 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {isPlaying ? (
+              <>
+                <button
+                  type="button"
+                  onClick={returnToTitle}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-white/[0.04] hover:bg-red-500/20 border border-white/12 hover:border-red-500/45 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5 text-red-400" />
+                  Return to Menu
+                </button>
 
-              <button
-                type="button"
-                onClick={closeSettings}
-                className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-extrabold text-sm uppercase tracking-wider transition-colors cursor-pointer"
+                <button
+                  type="button"
+                  onClick={closeSettings}
+                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-extrabold text-sm uppercase tracking-wider transition-colors cursor-pointer"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  Resume Game
+                </button>
+              </>
+            ) : (
+              <div className="w-full flex justify-end">
+                <button
+                  type="button"
+                  onClick={closeSettings}
+                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-extrabold text-sm uppercase tracking-wider transition-colors cursor-pointer"
+                >
+                  Save & Close
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="pt-2.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span className="font-mono-num">Atrium 7 · Created by jacobpillai · MIT</span>
+            <div className="flex items-center gap-2">
+              <a
+                href={CREATOR_YOUTUBE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-red-500/15 border border-white/12 hover:border-red-400/45 text-[10.5px] font-mono-num text-slate-300 hover:text-white transition-colors"
               >
-                <Play className="w-4 h-4 fill-current" />
-                Resume Game
-              </button>
-            </>
-          ) : (
-            <div className="w-full flex justify-end">
-              <button
-                type="button"
-                onClick={closeSettings}
-                className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-extrabold text-sm uppercase tracking-wider transition-colors cursor-pointer"
+                <YouTubeGlyph className="w-3 h-3 text-red-400" />
+                <span>YouTube @jacobpillai</span>
+              </a>
+              <a
+                href={CREATOR_GITHUB_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-amber-500/15 border border-white/12 hover:border-amber-400/45 text-[10.5px] font-mono-num text-slate-300 hover:text-white transition-colors"
               >
-                Save & Close
-              </button>
+                <GitHubGlyph className="w-3 h-3 text-slate-300" />
+                <span>GitHub</span>
+              </a>
             </div>
-          )}
+          </div>
         </div>
       </div>
     </div>
