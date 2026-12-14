@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Maximize2 } from 'lucide-react';
+import { ArrowUpRight } from 'lucide-react';
 import type { FloorNumber } from '../data/mallLayout';
 import { WORLD_TELEMETRY } from '../scene/worldTelemetry';
 import { useGameStore } from '../store/useGameStore';
 import { renderTacticalRadar } from './radarRenderer';
 
-const CANVAS_W = 244;
-const CANVAS_H = 148;
+const CANVAS_W = 248;
+const CANVAS_H = 150;
 const FLOORS: FloorNumber[] = [1, 2, 3];
 
 function extractSubZoneLabel(currentZone: string, viewedFloor: FloorNumber, playerFloor: FloorNumber): string {
@@ -99,9 +99,9 @@ export function FloorMinimap() {
   const subZone = extractSubZoneLabel(currentZone, viewedFloor, currentFloor);
 
   return (
-    <div className="absolute top-4 right-4 w-[256px] pointer-events-auto flex flex-col">
+    <div className="absolute top-3.5 right-4 w-[262px] pointer-events-auto flex flex-col">
       {/* Attached Top-Edge Floor Switcher Tabs (F1 | F2 | F3) */}
-      <div className="flex items-end gap-1 pl-1.5">
+      <div className="flex items-end gap-1.5 pl-1">
         {FLOORS.map((fl) => {
           const isViewed = viewedFloor === fl;
           const isPlayerHere = currentFloor === fl;
@@ -115,10 +115,10 @@ export function FloorMinimap() {
                   ? `Floor ${fl} (Your current floor)`
                   : `Click to preview Floor ${fl} radar`
               }
-              className={`relative inline-flex items-center gap-1.5 px-2.5 py-1 rounded-t-md border border-b-0 text-[11px] font-mono-num font-bold transition-colors cursor-pointer ${
+              className={`relative inline-flex items-center gap-1.5 px-3 py-1 rounded-t-lg border border-b-0 text-[11px] font-mono-num font-bold transition-colors cursor-pointer ${
                 isViewed
-                  ? 'bg-[#0E1116]/94 border-amber-400/70 text-amber-400'
-                  : 'bg-[#0E1116]/76 border-white/12 text-slate-400 hover:text-slate-200 hover:border-white/25'
+                  ? 'bg-[#12161F]/95 border-amber-400/75 text-amber-400 shadow-[0_-2px_10px_rgba(245,158,11,0.18)]'
+                  : 'bg-[#0E1116]/82 border-white/14 text-slate-400 hover:text-slate-200 hover:border-white/25'
               }`}
             >
               <span>F{fl}</span>
@@ -140,8 +140,8 @@ export function FloorMinimap() {
       </div>
 
       {/* Zero-Blur Tactical Radar Body */}
-      <div className="rounded-b-xl rounded-tr-xl tactical-hud shadow-[0_8px_24px_rgba(0,0,0,0.48)] overflow-hidden">
-        <div className="p-1.5 bg-[#090C11]/90 flex justify-center">
+      <div className="rounded-b-xl rounded-tr-xl bg-[#0D1118]/92 border border-white/14 shadow-[0_10px_28px_rgba(0,0,0,0.55)] overflow-hidden">
+        <div className="p-1.5 bg-[#090C11]/94 flex justify-center">
           <canvas
             ref={canvasRef}
             style={{ width: CANVAS_W, height: CANVAS_H }}
@@ -152,21 +152,22 @@ export function FloorMinimap() {
         </div>
 
         {/* Slim Footer Strip: Sub-Zone Name + [M] Full Map Hint */}
-        <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-t border-white/10 bg-[#0E1116]/92">
-          <span className="font-display font-bold text-[11.5px] uppercase tracking-wider text-slate-100 truncate">
+        <div className="flex items-center justify-between gap-2 px-3 py-2 border-t border-white/10 bg-[#0D1118]/95">
+          <span className="font-display font-bold text-xs uppercase tracking-wider text-slate-100 truncate">
             {subZone}
           </span>
           <button
             type="button"
             onClick={openFullMap}
-            className="inline-flex items-center gap-1 font-mono-num text-[10px] font-bold text-amber-400 hover:text-amber-300 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            className="inline-flex items-center gap-1 font-mono-num text-[10.5px] font-bold text-amber-400 hover:text-amber-300 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             title="Open Full-Screen Tactical Map (M)"
           >
             <span>[M] Full Map</span>
-            <Maximize2 className="w-2.5 h-2.5" />
+            <ArrowUpRight className="w-3 h-3" />
           </button>
         </div>
       </div>
     </div>
   );
 }
+

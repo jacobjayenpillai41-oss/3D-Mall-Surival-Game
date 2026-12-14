@@ -1,13 +1,14 @@
 import * as THREE from 'three';
 
 /**
- * Module-level shared Three.js Geometry & MeshLambertMaterial / MeshBasicMaterial pools.
- * Eliminates per-render GPU buffer allocations and heavy PBR MeshStandardMaterial shaders
- * across Roblox-style blocky rigs, weapons, shelves, and mall props.
+ * Module-level shared Three.js Geometry & Material pools.
+ * Eliminates per-render GPU buffer allocations across faceted low-poly tactical human rigs,
+ * weapons, shelves, volumetric cones, glow halos, and mall architecture.
  */
 
 const boxGeoCache = new Map<string, THREE.BoxGeometry>();
 const cylGeoCache = new Map<string, THREE.CylinderGeometry>();
+const icoGeoCache = new Map<string, THREE.IcosahedronGeometry>();
 const circleGeoCache = new Map<string, THREE.CircleGeometry>();
 const ringGeoCache = new Map<string, THREE.RingGeometry>();
 const octGeoCache = new Map<string, THREE.OctahedronGeometry>();
@@ -15,6 +16,7 @@ const coneGeoCache = new Map<string, THREE.ConeGeometry>();
 const planeGeoCache = new Map<string, THREE.PlaneGeometry>();
 
 const lambertMatCache = new Map<string, THREE.MeshLambertMaterial>();
+const flatStdMatCache = new Map<string, THREE.MeshStandardMaterial>();
 const basicMatCache = new Map<string, THREE.MeshBasicMaterial>();
 
 function roundKey(n: number): string {
@@ -35,13 +37,24 @@ export function getCylGeo(
   rt: number,
   rb: number,
   h: number,
-  segs = 8
+  segs = 8,
+  openEnded = false
 ): THREE.CylinderGeometry {
-  const key = `${roundKey(rt)}_${roundKey(rb)}_${roundKey(h)}_${segs}`;
+  const key = `${roundKey(rt)}_${roundKey(rb)}_${roundKey(h)}_${segs}_${openEnded ? 1 : 0}`;
   let geo = cylGeoCache.get(key);
   if (!geo) {
-    geo = new THREE.CylinderGeometry(rt, rb, h, segs);
+    geo = new THREE.CylinderGeometry(rt, rb, h, segs, 1, openEnded);
     cylGeoCache.set(key, geo);
+  }
+  return geo;
+}
+
+export function getIcoGeo(radius: number, detail = 1): THREE.IcosahedronGeometry {
+  const key = `${roundKey(radius)}_${detail}`;
+  let geo = icoGeoCache.get(key);
+  if (!geo) {
+    geo = new THREE.IcosahedronGeometry(radius, detail);
+    icoGeoCache.set(key, geo);
   }
   return geo;
 }
@@ -83,12 +96,13 @@ export function getOctGeo(radius: number): THREE.OctahedronGeometry {
 export function getConeGeo(
   radius: number,
   height: number,
-  segs = 6
+  segs = 6,
+  openEnded = false
 ): THREE.ConeGeometry {
-  const key = `${roundKey(radius)}_${roundKey(height)}_${segs}`;
+  const key = `${roundKey(radius)}_${roundKey(height)}_${segs}_${openEnded ? 1 : 0}`;
   let geo = coneGeoCache.get(key);
   if (!geo) {
-    geo = new THREE.ConeGeometry(radius, height, segs);
+    geo = new THREE.ConeGeometry(radius, height, segs, 1, openEnded);
     coneGeoCache.set(key, geo);
   }
   return geo;
@@ -117,6 +131,33 @@ export function getLambertMat(
       ...(emissive ? { emissive, emissiveIntensity } : {}),
     });
     lambertMatCache.set(key, mat);
+  }
+  return mat;
+}
+
+/**
+ * Cached flat-shaded PBR MeshStandardMaterial for stylized faceted low-poly tactical humans,
+ * gear silhouettes, infected humanoids, and armored guardians.
+ * Defaults to roughness 0.78, metalness 0.06, flatShading: true.
+ */
+export function getFlatStdMat(
+  color: string,
+  roughness = 0.78,
+  metalness = 0.06,
+  emissive?: string,
+  emissiveIntensity = 0
+): THREE.MeshStandardMaterial {
+  const key = `${color}|${roundKey(roughness)}|${roundKey(metalness)}|${emissive ?? ''}|${roundKey(emissiveIntensity)}`;
+  let mat = flatStdMatCache.get(key);
+  if (!mat) {
+    mat = new THREE.MeshStandardMaterial({
+      color,
+      roughness,
+      metalness,
+      flatShading: true,
+      ...(emissive ? { emissive, emissiveIntensity } : {}),
+    });
+    flatStdMatCache.set(key, mat);
   }
   return mat;
 }

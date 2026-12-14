@@ -2,11 +2,11 @@ import { memo, useRef } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { WEAPONS, type WeaponId } from '../data/weapons';
-import { ARCHETYPES } from '../data/archetypes';
 import { WeaponMesh } from './WeaponMesh';
 import type { PlayerAnimState } from './PlayerMesh';
 import { useGameStore } from '../store/useGameStore';
-import { getBoxGeo, getLambertMat } from './sharedAssets';
+import { getBoxGeo, getCylGeo, getIcoGeo } from './sharedAssets';
+import { getTacticalArchetypeLook, TACTICAL_MATS } from './TacticalHumanParts';
 
 export interface FirstPersonViewmodelProps {
   weaponId: WeaponId | null;
@@ -15,14 +15,18 @@ export interface FirstPersonViewmodelProps {
   enableWeaponSpotLight?: boolean;
 }
 
-const FP_ARM_GEO = getBoxGeo(0.24, 0.58, 0.24);
-const FP_CUFF_GEO = getBoxGeo(0.27, 0.28, 0.27);
-const FP_STRIPE_GEO = getBoxGeo(0.28, 0.05, 0.28);
-const FP_SKIN_MAT = getLambertMat('#FACC15');
+// Faceted low-poly tactical forearm, cuff, watch strap, and gloved hand
+const FP_SLEEVE_GEO = getCylGeo(0.088, 0.068, 0.42, 6);
+const FP_CUFF_GEO = getCylGeo(0.072, 0.066, 0.075, 6);
+const FP_WATCH_BAND_GEO = getCylGeo(0.069, 0.069, 0.036, 6);
+const FP_WATCH_DIAL_GEO = getBoxGeo(0.042, 0.032, 0.025);
+const FP_WRIST_GEO = getCylGeo(0.056, 0.054, 0.08, 6);
+const FP_GLOVE_PALM_GEO = getIcoGeo(0.068, 0);
+const FP_GLOVE_THUMB_GEO = getCylGeo(0.024, 0.02, 0.085, 5);
 
 /**
- * Stylized Roblox-style blocky First-Person Viewmodel (right arm + equipped weapon)
- * using shared geometries & MeshLambertMaterial.
+ * Faceted low-poly tactical First-Person Viewmodel (tapered sleeved forearm,
+ * tactical glove gripping the weapon, and archetype accent watch/cuff).
  */
 export const FirstPersonViewmodel = memo(function FirstPersonViewmodel({
   weaponId,
@@ -33,10 +37,11 @@ export const FirstPersonViewmodel = memo(function FirstPersonViewmodel({
   const { camera } = useThree();
   const anchorRef = useRef<THREE.Group>(null);
   const rigRef = useRef<THREE.Group>(null);
+  const muzzleRef = useRef<THREE.Mesh>(null);
   const bobPhase = useRef(0);
   const recoilKick = useRef(0);
   const selectedArchetype = useGameStore((s) => s.selectedArchetype);
-  const arch = ARCHETYPES[selectedArchetype];
+  const look = getTacticalArchetypeLook(selectedArchetype);
 
   const weaponDef = weaponId ? WEAPONS[weaponId] : null;
   const isRanged = weaponDef?.kind === 'ranged';
@@ -52,6 +57,9 @@ export const FirstPersonViewmodel = memo(function FirstPersonViewmodel({
     anchorRef.current.quaternion.copy(camera.quaternion);
 
     const anim = animRef.current;
+    if (muzzleRef.current) {
+      muzzleRef.current.visible = anim.muzzleFlashTimer > 0 && isRanged;
+    }
     const isReloading = useGameStore.getState().isReloading;
 
     const moving = anim.speedRatio > 0.05 && anim.isGrounded;
@@ -69,8 +77,8 @@ export const FirstPersonViewmodel = memo(function FirstPersonViewmodel({
       recoilKick.current = THREE.MathUtils.damp(recoilKick.current, 0, 18, dt);
     }
 
-    let targetX = (isRanged ? 0.28 : 0.34) + bobX;
-    let targetY = (isRanged ? -0.26 : -0.32) + bobY;
+    let targetX = (isRanged ? 0.27 : 0.33) + bobX;
+    let targetY = (isRanged ? -0.25 : -0.3) + bobY;
     let targetZ = isRanged ? -0.44 : -0.46;
     let targetRotX = isRanged ? 0.03 : 0.14;
     let targetRotY = isRanged ? 0.06 : -0.18;
@@ -130,27 +138,34 @@ export const FirstPersonViewmodel = memo(function FirstPersonViewmodel({
     rigRef.current.rotation.z = THREE.MathUtils.damp(rigRef.current.rotation.z, targetRotZ, dampRate, dt);
   });
 
-  const showMuzzle = animRef.current.muzzleFlashTimer > 0;
-  const sleeveMat = getLambertMat(arch.sleeveColor);
-  const accentMat = getLambertMat(arch.accentColor);
-
   return (
     <group ref={anchorRef} visible={visible}>
-      <group ref={rigRef} position={[0.32, -0.3, -0.45]} scale={[0.68, 0.68, 0.68]}>
-        <group position={[0.04, -0.14, 0.24]} rotation={[1.38, -0.1, 0.08]}>
-          <mesh position={[0, -0.06, 0]} geometry={FP_ARM_GEO} material={FP_SKIN_MAT} />
-          <mesh position={[0, 0.16, 0]} geometry={FP_CUFF_GEO} material={sleeveMat} />
-          <mesh position={[0, 0.03, 0]} geometry={FP_STRIPE_GEO} material={accentMat} />
+      <group ref={rigRef} position={[0.3, -0.28, -0.45]} scale={[0.72, 0.72, 0.72]}>
+        {/* Tapered Faceted Tactical Forearm + Gloved Hand */}
+        <group position={[0.04, -0.14, 0.2]} rotation={[1.38, -0.12, 0.08]}>
+          <mesh position={[0, 0.15, 0]} geometry={FP_SLEEVE_GEO} material={look.jacketMat} />
+          <mesh position={[0, -0.05, 0]} geometry={FP_CUFF_GEO} material={look.vestMat} />
+          <mesh position={[0, -0.09, 0]} geometry={FP_WATCH_BAND_GEO} material={TACTICAL_MATS.leatherDark} />
+          <mesh position={[-0.058, -0.09, -0.02]} geometry={FP_WATCH_DIAL_GEO} material={look.visorEmissiveMat} />
+          <mesh position={[0, -0.14, 0]} geometry={FP_WRIST_GEO} material={TACTICAL_MATS.glove} />
+          <mesh position={[0, -0.2, -0.01]} scale={[0.92, 1.05, 0.88]} geometry={FP_GLOVE_PALM_GEO} material={TACTICAL_MATS.glove} />
+          <mesh
+            position={[-0.052, -0.19, -0.045]}
+            rotation={[0.45, 0, 0.65]}
+            geometry={FP_GLOVE_THUMB_GEO}
+            material={TACTICAL_MATS.glove}
+          />
         </group>
 
+        {/* Equipped Weapon seated cleanly inside gloved grip */}
         {weaponId && (
           <group
-            position={[0, isRanged ? 0.02 : -0.04, isRanged ? -0.06 : -0.02]}
+            position={[0.01, isRanged ? 0.015 : -0.04, isRanged ? -0.05 : -0.015]}
             rotation={isRanged ? [0, 0, 0] : [-0.45, 0.18, 0.15]}
           >
             <WeaponMesh
               weaponId={weaponId}
-              muzzleFlash={showMuzzle}
+              muzzleFlashRef={muzzleRef}
               enableSpotLight={visible && enableWeaponSpotLight}
             />
           </group>

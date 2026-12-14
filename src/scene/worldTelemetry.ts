@@ -18,7 +18,7 @@ export interface MinimapThreatDot {
   x: number;
   z: number;
   floor: FloorNumber;
-  kind: 'guardian' | 'zombie' | 'rat' | 'hostile';
+  kind: 'guardian' | 'zombie' | 'rat' | 'hostile' | 'brute';
   alerted: boolean;
   tier: number;
 }
@@ -77,6 +77,13 @@ export function getArchetypeInitial(archetypeId: ArchetypeId | null): string {
  * Shared mutable telemetry written directly in the 3D useFrame loop and sampled
  * at ~15–20 FPS by the 2D Tactical Radar & HUD overlays — zero nested React DOM inside <Canvas>.
  */
+export interface MinimapFlarePing {
+  x: number;
+  z: number;
+  floor: FloorNumber;
+  remaining: number;
+}
+
 export const WORLD_TELEMETRY = {
   playerX: 0,
   playerY: 0,
@@ -86,6 +93,7 @@ export const WORLD_TELEMETRY = {
   bots: [] as MinimapBotDot[],
   threats: [] as MinimapThreatDot[],
   activeLures: [] as MinimapLureDot[],
+  activeFlare: null as MinimapFlarePing | null,
   offscreenAllies: [] as OffscreenAllyMarker[],
   escalatorTags: [] as ProjectedEscalatorTag[],
   floorAlerts: {
@@ -94,5 +102,9 @@ export const WORLD_TELEMETRY = {
     3: false,
   } as Record<FloorNumber, boolean>,
   storeHasUnlooted: {} as Record<string, boolean>,
+  drawCalls: 0,
+  triangles: 0,
+  activeDpr: 1.0,
 };
+
 

@@ -5,6 +5,7 @@ import {
   type ArchetypeId,
   type RecruitPerkId,
 } from '../data/archetypes';
+import { DIFFICULTIES, type DifficultyId } from '../data/difficulty';
 import { STORES, type FloorNumber } from '../data/mallLayout';
 import {
   createWeaponInstance,
@@ -24,6 +25,19 @@ export type AiMode = 'smart' | 'dumb';
 export type GfxMode = 'potato' | 'balanced' | 'normal';
 export type SquadCommandType = 'follow' | 'attack' | 'loot' | 'hold_rescue';
 export type DamageDirection = 'all' | 'top' | 'bottom' | 'left' | 'right';
+export type MallEventKind = 'power_outage' | 'supply_flare' | 'lockdown_surge';
+
+export interface ActiveMallEvent {
+  id: number;
+  kind: MallEventKind;
+  title: string;
+  detail: string;
+  remaining: number;
+  duration: number;
+  flarePos?: [number, number, number];
+  flareFloor?: FloorNumber;
+}
+
 export type BotAiState =
   | 'FOLLOW'
   | 'WANDER_LOOT'
@@ -42,6 +56,7 @@ export type CraftRecipeId =
   | 'field_bandage'
   | 'trauma_medkit'
   | 'noisemaker_lure'
+  | 'spike_trap'
   | 'reinforced_melee';
 
 export interface CraftRecipeDef {
@@ -77,6 +92,14 @@ export const CRAFT_RECIPES: CraftRecipeDef[] = [
     scrapCost: 2,
     outputLabel: '+1 Lure',
     description: 'Press [C] to throw. Blinks & beeps for 6s, pulling guardians & roamers.',
+  },
+  {
+    id: 'spike_trap',
+    name: 'Floor Spike Trap',
+    clothCost: 1,
+    scrapCost: 2,
+    outputLabel: '+1 Trap',
+    description: 'Press [B] to deploy on floor (max 4). Deals 45 DMG + slows enemies (3 charges).',
   },
   {
     id: 'reinforced_melee',
@@ -245,20 +268,26 @@ interface PersistedSettings {
   gfxMode: GfxMode;
   showFps: boolean;
   masterVolume: number;
+  musicVolume: number;
+  sfxVolume: number;
   isMuted: boolean;
   mouseSensitivity: number;
   defaultCameraMode: CameraMode;
   aiMode: AiMode;
+  difficulty: DifficultyId;
 }
 
 const DEFAULT_SETTINGS: PersistedSettings = {
   gfxMode: 'balanced',
   showFps: true,
   masterVolume: 0.8,
+  musicVolume: 0.55,
+  sfxVolume: 0.85,
   isMuted: false,
   mouseSensitivity: 1.0,
   defaultCameraMode: 'first',
   aiMode: 'smart',
+  difficulty: 'survivor',
 };
 
 function loadPersistedSettings(): PersistedSettings {
@@ -279,10 +308,24 @@ function loadPersistedSettings(): PersistedSettings {
       parsed.defaultCameraMode === 'first' || parsed.defaultCameraMode === 'third'
         ? parsed.defaultCameraMode
         : DEFAULT_SETTINGS.defaultCameraMode;
+    const difficulty: DifficultyId =
+      parsed.difficulty === 'scavenger' ||
+      parsed.difficulty === 'survivor' ||
+      parsed.difficulty === 'nightmare'
+        ? parsed.difficulty
+        : DEFAULT_SETTINGS.difficulty;
     const masterVolume =
       typeof parsed.masterVolume === 'number' && Number.isFinite(parsed.masterVolume)
         ? Math.max(0, Math.min(1, parsed.masterVolume))
         : DEFAULT_SETTINGS.masterVolume;
+    const musicVolume =
+      typeof parsed.musicVolume === 'number' && Number.isFinite(parsed.musicVolume)
+        ? Math.max(0, Math.min(1, parsed.musicVolume))
+        : DEFAULT_SETTINGS.musicVolume;
+    const sfxVolume =
+      typeof parsed.sfxVolume === 'number' && Number.isFinite(parsed.sfxVolume)
+        ? Math.max(0, Math.min(1, parsed.sfxVolume))
+        : DEFAULT_SETTINGS.sfxVolume;
     const mouseSensitivity =
       typeof parsed.mouseSensitivity === 'number' && Number.isFinite(parsed.mouseSensitivity)
         ? Math.max(0.3, Math.min(2.5, parsed.mouseSensitivity))
@@ -291,10 +334,13 @@ function loadPersistedSettings(): PersistedSettings {
       gfxMode,
       showFps: typeof parsed.showFps === 'boolean' ? parsed.showFps : DEFAULT_SETTINGS.showFps,
       masterVolume,
+      musicVolume,
+      sfxVolume,
       isMuted: typeof parsed.isMuted === 'boolean' ? parsed.isMuted : DEFAULT_SETTINGS.isMuted,
       mouseSensitivity,
       defaultCameraMode,
       aiMode,
+      difficulty,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -435,7 +481,11 @@ interface GameState {
   aiMode: AiMode;
   gfxMode: GfxMode;
   showFps: boolean;
+  showSandboxTools: boolean;
   fps: number;
+  drawCalls: number;
+  triangles: number;
+  activeDpr: number;
   squadCommand: SquadCommandType;
   squadCommandSeq: number;
   squadMembers: SquadMemberHud[];
@@ -466,18 +516,24 @@ interface GameState {
   medkitCount: number;
   reviveKitCount: number;
   noisemakerCount: number;
+  spikeTrapCount: number;
   clothCount: number;
   scrapCount: number;
   isReloading: boolean;
   reloadProgress: number;
 
-  // Telemetry & HUD
+  // Difficulty, Atmosphere, Telemetry & HUD
+  difficulty: DifficultyId;
+  flashlightOn: boolean;
+  activeMallEvent: ActiveMallEvent | null;
   currentFloor: FloorNumber;
   currentZone: string;
   showMinimap: boolean;
   noiseLevel: number;
   activeAggroCount: number;
   masterVolume: number;
+  musicVolume: number;
+  sfxVolume: number;
   isMuted: boolean;
   showControlsLegend: boolean;
   hitmarkerUntil: number;
@@ -498,6 +554,7 @@ interface GameState {
 
   // Actions
   selectArchetype: (id: ArchetypeId) => void;
+  setDifficulty: (id: DifficultyId) => void;
   startGame: () => void;
   restartGame: () => void;
   returnToTitle: () => void;
@@ -510,13 +567,20 @@ interface GameState {
   setAiMode: (mode: AiMode) => void;
   setGfxMode: (mode: GfxMode) => void;
   setShowFps: (show: boolean) => void;
+  setShowSandboxTools: (show: boolean) => void;
   setMasterVolume: (vol: number) => void;
+  setMusicVolume: (vol: number) => void;
+  setSfxVolume: (vol: number) => void;
   setMouseSensitivity: (sens: number) => void;
   setDefaultCameraMode: (mode: CameraMode) => void;
+  toggleFlashlight: () => boolean;
+  setFlashlightOn: (on: boolean) => void;
+  setActiveMallEvent: (event: ActiveMallEvent | null) => void;
   openSettings: () => void;
   closeSettings: () => void;
   toggleSettings: () => void;
   setFps: (fps: number) => void;
+  setRenderMetrics: (fps: number, drawCalls: number, triangles: number, activeDpr?: number) => void;
   issueSquadCommand: (cmd: SquadCommandType) => void;
   toggleRecruitsDrawer: () => void;
   toggleMute: () => void;
@@ -584,10 +648,11 @@ interface GameState {
   consumeMedkit: () => boolean;
   consumeSmartHeal: () => 'medkit' | 'bandage' | null;
   consumeNoisemaker: () => boolean;
+  consumeSpikeTrap: () => boolean;
   addConsumables: (food: number, bandages: number, reviveKits?: number) => void;
   addMaterials: (cloth: number, scrap: number) => void;
   dropStackableItem: (
-    kind: 'food' | 'bandage' | 'medkit' | 'noisemaker' | 'cloth' | 'scrap'
+    kind: 'food' | 'bandage' | 'medkit' | 'noisemaker' | 'spike_trap' | 'cloth' | 'scrap'
   ) => void;
   craftRecipe: (recipeId: CraftRecipeId) => boolean;
   stealPlayerItem: () => { type: 'ammo' | 'food'; amount: number; label: string } | null;
@@ -657,7 +722,11 @@ export const useGameStore = create<GameState>((set, get) => ({
   aiMode: INITIAL_SETTINGS.aiMode,
   gfxMode: INITIAL_SETTINGS.gfxMode,
   showFps: INITIAL_SETTINGS.showFps,
+  showSandboxTools: false,
   fps: 60,
+  drawCalls: 0,
+  triangles: 0,
+  activeDpr: 1.0,
   squadCommand: 'follow',
   squadCommandSeq: 0,
   squadMembers: buildInitialCoreSquadHud(INITIAL_AI_ARCHS),
@@ -687,17 +756,23 @@ export const useGameStore = create<GameState>((set, get) => ({
   medkitCount: 0,
   reviveKitCount: 0,
   noisemakerCount: 0,
+  spikeTrapCount: 0,
   clothCount: 0,
   scrapCount: 0,
   isReloading: false,
   reloadProgress: 0,
 
+  difficulty: INITIAL_SETTINGS.difficulty,
+  flashlightOn: false,
+  activeMallEvent: null,
   currentFloor: 1,
   currentZone: 'F1 · Central Atrium',
   showMinimap: true,
   noiseLevel: 0,
   activeAggroCount: 0,
   masterVolume: INITIAL_SETTINGS.masterVolume,
+  musicVolume: INITIAL_SETTINGS.musicVolume,
+  sfxVolume: INITIAL_SETTINGS.sfxVolume,
   isMuted: INITIAL_SETTINGS.isMuted,
   showControlsLegend: false,
   hitmarkerUntil: 0,
@@ -725,6 +800,24 @@ export const useGameStore = create<GameState>((set, get) => ({
   dayStats: createEmptyDayStats(),
 
   selectArchetype: (id) => set({ selectedArchetype: id }),
+  setDifficulty: (id) => {
+    const s = get();
+    // Locked during active runs — selectable on the Start Screen only before deploying Day 1
+    if (s.status !== 'title') return;
+    set({ difficulty: id });
+    savePersistedSettings({
+      gfxMode: s.gfxMode,
+      showFps: s.showFps,
+      masterVolume: s.masterVolume,
+      musicVolume: s.musicVolume,
+      sfxVolume: s.sfxVolume,
+      isMuted: s.isMuted,
+      mouseSensitivity: s.mouseSensitivity,
+      defaultCameraMode: s.defaultCameraMode,
+      aiMode: s.aiMode,
+      difficulty: id,
+    });
+  },
 
   hasActiveTeamArchetype: (archId) => {
     const state = get();
@@ -776,8 +869,11 @@ export const useGameStore = create<GameState>((set, get) => ({
       medkitCount: 0,
       reviveKitCount: 0,
       noisemakerCount: 0,
+      spikeTrapCount: 0,
       clothCount: 0,
       scrapCount: 0,
+      flashlightOn: false,
+      activeMallEvent: null,
       isReloading: false,
       reloadProgress: 0,
       tauntCooldown: 0,
@@ -801,7 +897,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       dayStats: createEmptyDayStats(),
       toast: {
         id: ++toastCounter,
-        text: `Deployed as ${arch.name} with 3 Quad teammates (${state.aiMode.toUpperCase()} AI)`,
+        text: `Deployed as ${arch.name} · ${DIFFICULTIES[state.difficulty].label} Mode (${state.aiMode.toUpperCase()} AI)`,
         tone: 'info',
       },
     }));
@@ -822,6 +918,8 @@ export const useGameStore = create<GameState>((set, get) => ({
       activeSurvivorDialog: null,
       activeAllyDialogId: null,
       activeDebrief: null,
+      flashlightOn: false,
+      activeMallEvent: null,
       extractionActive: false,
       extractionProgress: 0,
       extractionInside: false,
@@ -872,6 +970,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       isInventoryOpen: false,
       activeSurvivorDialog: null,
       activeAllyDialogId: null,
+      activeMallEvent: null,
       stats: nextTotalStats,
       activeDebrief: {
         kind: 'gameover',
@@ -908,6 +1007,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       extractionActive: isDay7,
       extractionProgress: 0,
       extractionInside: false,
+      activeMallEvent: null,
       activeDebrief: null,
       dayResetCounter: state.dayResetCounter + 1,
       storeStates: buildInitialStoreStates(),
@@ -936,6 +1036,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       isSettingsOpen: false,
       isFullMapOpen: false,
       isInventoryOpen: false,
+      activeMallEvent: null,
       activeDebrief: null,
       dayResetCounter: state.dayResetCounter + 1,
       storeStates: buildInitialStoreStates(),
@@ -1000,6 +1101,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       isInventoryOpen: false,
       activeSurvivorDialog: null,
       activeAllyDialogId: null,
+      activeMallEvent: null,
       extractionProgress: EXTRACTION_HOLD_SECONDS,
       extractionInside: true,
       stats: nextTotalStats,
@@ -1032,10 +1134,13 @@ export const useGameStore = create<GameState>((set, get) => ({
       gfxMode: s.gfxMode,
       showFps: s.showFps,
       masterVolume: s.masterVolume,
+      musicVolume: s.musicVolume,
+      sfxVolume: s.sfxVolume,
       isMuted: s.isMuted,
       mouseSensitivity: s.mouseSensitivity,
       defaultCameraMode: s.defaultCameraMode,
       aiMode: mode,
+      difficulty: s.difficulty,
     });
     if (s.status === 'playing' && !s.isSettingsOpen) {
       s.showToast(
@@ -1054,10 +1159,13 @@ export const useGameStore = create<GameState>((set, get) => ({
       gfxMode: mode,
       showFps: s.showFps,
       masterVolume: s.masterVolume,
+      musicVolume: s.musicVolume,
+      sfxVolume: s.sfxVolume,
       isMuted: s.isMuted,
       mouseSensitivity: s.mouseSensitivity,
       defaultCameraMode: s.defaultCameraMode,
       aiMode: s.aiMode,
+      difficulty: s.difficulty,
     });
     if (s.status === 'playing' && !s.isSettingsOpen) {
       s.showToast(
@@ -1065,7 +1173,7 @@ export const useGameStore = create<GameState>((set, get) => ({
           ? 'Graphics: POTATO — DPR 1.0, antialiased edges & off-floor culling for max FPS'
           : mode === 'balanced'
             ? 'Graphics: BALANCED — Crisp DPR 1.5, baked AO lighting & soft contact shadows'
-            : 'Graphics: NORMAL — Full native DPR, fog-free daytime, dynamic lights & red night fog',
+            : 'Graphics: NORMAL — Full native DPR, fog-free daytime, dynamic lights & dark night fog',
         'info'
       );
     }
@@ -1078,10 +1186,13 @@ export const useGameStore = create<GameState>((set, get) => ({
       gfxMode: s.gfxMode,
       showFps: show,
       masterVolume: s.masterVolume,
+      musicVolume: s.musicVolume,
+      sfxVolume: s.sfxVolume,
       isMuted: s.isMuted,
       mouseSensitivity: s.mouseSensitivity,
       defaultCameraMode: s.defaultCameraMode,
       aiMode: s.aiMode,
+      difficulty: s.difficulty,
     });
   },
 
@@ -1093,12 +1204,61 @@ export const useGameStore = create<GameState>((set, get) => ({
       gfxMode: s.gfxMode,
       showFps: s.showFps,
       masterVolume: clamped,
+      musicVolume: s.musicVolume,
+      sfxVolume: s.sfxVolume,
       isMuted: s.isMuted,
       mouseSensitivity: s.mouseSensitivity,
       defaultCameraMode: s.defaultCameraMode,
       aiMode: s.aiMode,
+      difficulty: s.difficulty,
     });
   },
+
+  setMusicVolume: (vol) => {
+    const clamped = Math.max(0, Math.min(1, vol));
+    set({ musicVolume: clamped });
+    const s = get();
+    savePersistedSettings({
+      gfxMode: s.gfxMode,
+      showFps: s.showFps,
+      masterVolume: s.masterVolume,
+      musicVolume: clamped,
+      sfxVolume: s.sfxVolume,
+      isMuted: s.isMuted,
+      mouseSensitivity: s.mouseSensitivity,
+      defaultCameraMode: s.defaultCameraMode,
+      aiMode: s.aiMode,
+      difficulty: s.difficulty,
+    });
+  },
+
+  setSfxVolume: (vol) => {
+    const clamped = Math.max(0, Math.min(1, vol));
+    set({ sfxVolume: clamped });
+    const s = get();
+    savePersistedSettings({
+      gfxMode: s.gfxMode,
+      showFps: s.showFps,
+      masterVolume: s.masterVolume,
+      musicVolume: s.musicVolume,
+      sfxVolume: clamped,
+      isMuted: s.isMuted,
+      mouseSensitivity: s.mouseSensitivity,
+      defaultCameraMode: s.defaultCameraMode,
+      aiMode: s.aiMode,
+      difficulty: s.difficulty,
+    });
+  },
+
+  toggleFlashlight: () => {
+    const next = !get().flashlightOn;
+    set({ flashlightOn: next });
+    return next;
+  },
+
+  setFlashlightOn: (on) => set({ flashlightOn: on }),
+
+  setActiveMallEvent: (event) => set({ activeMallEvent: event }),
 
   setMouseSensitivity: (sens) => {
     const clamped = Math.max(0.3, Math.min(2.5, Math.round(sens * 20) / 20));
@@ -1108,10 +1268,13 @@ export const useGameStore = create<GameState>((set, get) => ({
       gfxMode: s.gfxMode,
       showFps: s.showFps,
       masterVolume: s.masterVolume,
+      musicVolume: s.musicVolume,
+      sfxVolume: s.sfxVolume,
       isMuted: s.isMuted,
       mouseSensitivity: clamped,
       defaultCameraMode: s.defaultCameraMode,
       aiMode: s.aiMode,
+      difficulty: s.difficulty,
     });
   },
 
@@ -1122,10 +1285,13 @@ export const useGameStore = create<GameState>((set, get) => ({
       gfxMode: s.gfxMode,
       showFps: s.showFps,
       masterVolume: s.masterVolume,
+      musicVolume: s.musicVolume,
+      sfxVolume: s.sfxVolume,
       isMuted: s.isMuted,
       mouseSensitivity: s.mouseSensitivity,
       defaultCameraMode: mode,
       aiMode: s.aiMode,
+      difficulty: s.difficulty,
     });
   },
 
@@ -1152,10 +1318,26 @@ export const useGameStore = create<GameState>((set, get) => ({
     }
   },
 
+  setShowSandboxTools: (show) => set({ showSandboxTools: show }),
+
   setFps: (fps) => {
     const rounded = Math.max(0, Math.round(fps));
     if (get().fps !== rounded) {
       set({ fps: rounded });
+    }
+  },
+
+  setRenderMetrics: (fps, drawCalls, triangles, activeDpr) => {
+    const roundedFps = Math.max(0, Math.round(fps));
+    const roundedDpr = activeDpr !== undefined ? Math.round(activeDpr * 100) / 100 : get().activeDpr;
+    const s = get();
+    if (
+      s.fps !== roundedFps ||
+      s.drawCalls !== drawCalls ||
+      s.triangles !== triangles ||
+      s.activeDpr !== roundedDpr
+    ) {
+      set({ fps: roundedFps, drawCalls, triangles, activeDpr: roundedDpr });
     }
   },
 
@@ -1183,10 +1365,13 @@ export const useGameStore = create<GameState>((set, get) => ({
       gfxMode: s.gfxMode,
       showFps: s.showFps,
       masterVolume: s.masterVolume,
+      musicVolume: s.musicVolume,
+      sfxVolume: s.sfxVolume,
       isMuted: nextMuted,
       mouseSensitivity: s.mouseSensitivity,
       defaultCameraMode: s.defaultCameraMode,
       aiMode: s.aiMode,
+      difficulty: s.difficulty,
     });
   },
   toggleControlsLegend: () => set((s) => ({ showControlsLegend: !s.showControlsLegend })),
@@ -1816,6 +2001,7 @@ export const useGameStore = create<GameState>((set, get) => ({
         isSettingsOpen: false,
         activeSurvivorDialog: null,
         activeAllyDialogId: null,
+        activeMallEvent: null,
         phaseTime: 0,
         hp: pHp,
         hunger: pHunger,
@@ -1960,6 +2146,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       isInventoryOpen: false,
       isFullMapOpen: false,
       isSettingsOpen: false,
+      activeMallEvent: null,
       activeSurvivorDialog: null,
       activeAllyDialogId: null,
       hp: pHp,
@@ -2122,6 +2309,15 @@ export const useGameStore = create<GameState>((set, get) => ({
     return true;
   },
 
+  consumeSpikeTrap: () => {
+    const state = get();
+    if (state.spikeTrapCount <= 0 || state.status !== 'playing' || state.playerDowned) {
+      return false;
+    }
+    set({ spikeTrapCount: state.spikeTrapCount - 1 });
+    return true;
+  },
+
   addConsumables: (food, bandages, reviveKits = 0) => {
     set((s) => ({
       foodCount: s.foodCount + food,
@@ -2159,6 +2355,11 @@ export const useGameStore = create<GameState>((set, get) => ({
       set({
         noisemakerCount: state.noisemakerCount - 1,
         toast: { id: ++toastCounter, text: 'Dropped 1 Noisemaker Lure', tone: 'info' },
+      });
+    } else if (kind === 'spike_trap' && state.spikeTrapCount > 0) {
+      set({
+        spikeTrapCount: state.spikeTrapCount - 1,
+        toast: { id: ++toastCounter, text: 'Dropped 1 Floor Spike Trap', tone: 'info' },
       });
     } else if (kind === 'cloth' && state.clothCount > 0) {
       set({
@@ -2216,6 +2417,23 @@ export const useGameStore = create<GameState>((set, get) => ({
         toast: {
           id: ++toastCounter,
           text: 'Crafted Noisemaker Lure — Press [C] in world to throw!',
+          tone: 'loot',
+        },
+      });
+      return true;
+    }
+
+    if (recipeId === 'spike_trap') {
+      if (state.scrapCount < 2 || state.clothCount < 1) return false;
+      set({
+        scrapCount: state.scrapCount - 2,
+        clothCount: state.clothCount - 1,
+        spikeTrapCount: state.spikeTrapCount + 1,
+        stats: nextStats,
+        dayStats: nextDayStats,
+        toast: {
+          id: ++toastCounter,
+          text: 'Crafted Floor Spike Trap — Press [B] in world to deploy!',
           tone: 'loot',
         },
       });

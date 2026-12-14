@@ -445,6 +445,57 @@ export function renderTacticalRadar({
     ctx.stroke();
   }
 
+  // 6c. Active Night Supply Flare Beacon (Pulsing Emerald Sonar Ping)
+  const activeFlare = WORLD_TELEMETRY.activeFlare;
+  if (activeFlare) {
+    const fx = toX(activeFlare.x);
+    const fy = toY(activeFlare.z);
+    if (activeFlare.floor === floor) {
+      const flareWave = (now * 0.0018) % 1;
+      const ringR = (detailed ? 7 : 4) + flareWave * (detailed ? 26 : 14);
+      ctx.beginPath();
+      ctx.arc(fx, fy, ringR, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(16, 185, 129, ${(0.92 * (1 - flareWave)).toFixed(2)})`;
+      ctx.lineWidth = detailed ? 2.0 : 1.4;
+      ctx.stroke();
+
+      const r = detailed ? 6.2 : 3.8;
+      ctx.beginPath();
+      ctx.moveTo(fx, fy - r);
+      ctx.lineTo(fx + r, fy);
+      ctx.lineTo(fx, fy + r);
+      ctx.lineTo(fx - r, fy);
+      ctx.closePath();
+      ctx.fillStyle = '#10B981';
+      ctx.fill();
+      ctx.strokeStyle = '#ECFDF5';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+
+      ctx.font = detailed
+        ? '700 9px "JetBrains Mono", ui-monospace, monospace'
+        : '700 6.5px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = '#6EE7B7';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText('FLARE', fx, fy + r + 2);
+    } else if (detailed) {
+      ctx.save();
+      ctx.setLineDash([2.5, 2.5]);
+      ctx.beginPath();
+      ctx.arc(fx, fy, 6, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(16, 185, 129, 0.55)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+      ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = 'rgba(110, 231, 183, 0.72)';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`FLARE F${activeFlare.floor}`, fx, fy + 8);
+    }
+  }
+
   // 7. Threats: Store Guardians, Zombies, Rats & Hostiles (Glowing #EF4444 + Expanding Aggro Pulse Ring)
   const aggroWave = (now * 0.0019) % 1;
   for (let i = 0; i < WORLD_TELEMETRY.threats.length; i++) {
@@ -454,17 +505,22 @@ export function renderTacticalRadar({
     const tx = toX(th.x);
     const ty = toY(th.z);
     const isGuardian = th.kind === 'guardian';
+    const isBrute = th.kind === 'brute';
     const baseR = detailed
       ? isGuardian
         ? 4.6
-        : th.kind === 'rat'
-          ? 2.4
-          : 3.2
+        : isBrute
+          ? 3.9
+          : th.kind === 'rat'
+            ? 2.4
+            : 3.2
       : isGuardian
         ? 2.9
-        : th.kind === 'rat'
-          ? 1.5
-          : 2.0;
+        : isBrute
+          ? 2.4
+          : th.kind === 'rat'
+            ? 1.5
+            : 2.0;
 
     // Expanding crimson pulse ring when enemy is alerted by noise/aggro
     if (th.alerted) {

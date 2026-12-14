@@ -15,6 +15,7 @@ import {
   Utensils,
 } from 'lucide-react';
 import { ARCHETYPES } from '../data/archetypes';
+import { DIFFICULTIES } from '../data/difficulty';
 import { MAX_DAYS, useGameStore } from '../store/useGameStore';
 import { playLootChime, playRestChime, syncAudioVolume, unlockAudio } from '../audio/sfx';
 
@@ -46,6 +47,7 @@ function useAnimatedNumber(target: number, active: boolean, durationMs = 650): n
 export function DebriefModal() {
   const debrief = useGameStore((s) => s.activeDebrief);
   const selectedArchetype = useGameStore((s) => s.selectedArchetype);
+  const difficulty = useGameStore((s) => s.difficulty);
   const foodCount = useGameStore((s) => s.foodCount);
   const bandageCount = useGameStore((s) => s.bandageCount);
   const continueToNextDay = useGameStore((s) => s.continueToNextDay);
@@ -79,6 +81,7 @@ export function DebriefModal() {
   if (!debrief) return null;
 
   const activeArch = ARCHETYPES[selectedArchetype];
+  const activeDiff = DIFFICULTIES[difficulty];
   const isEnteringDay7 = isDaySurvived && debrief.nextDay >= MAX_DAYS;
 
   const headerTitle = isVictory
@@ -149,6 +152,13 @@ export function DebriefModal() {
                 <span className="text-white/20">|</span>
                 <span className="font-mono-num text-[10.5px] text-slate-300">
                   {activeArch.name} Lead
+                </span>
+                <span className="text-white/20">|</span>
+                <span
+                  className="font-mono-num text-[10.5px] font-bold uppercase"
+                  style={{ color: activeDiff.accentColor }}
+                >
+                  {activeDiff.label}
                 </span>
               </div>
               <h2 className="font-display text-3xl sm:text-4xl font-extrabold uppercase tracking-wider text-white leading-none mt-1">

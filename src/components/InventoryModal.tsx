@@ -10,6 +10,7 @@ import {
   HeartPulse,
   Layers,
   Scissors,
+  ShieldAlert,
   ShieldPlus,
   Sparkles,
   Swords,
@@ -35,8 +36,23 @@ import {
 } from '../store/useGameStore';
 import { playCraftSuccess, playLootChime } from '../audio/sfx';
 
-type DroppableStackKind = 'food' | 'bandage' | 'medkit' | 'noisemaker' | 'cloth' | 'scrap';
-type StackableId = 'medkit' | 'bandage' | 'food' | 'reviveKit' | 'noisemaker' | 'cloth' | 'scrap';
+type DroppableStackKind =
+  | 'food'
+  | 'bandage'
+  | 'medkit'
+  | 'noisemaker'
+  | 'spike_trap'
+  | 'cloth'
+  | 'scrap';
+type StackableId =
+  | 'medkit'
+  | 'bandage'
+  | 'food'
+  | 'reviveKit'
+  | 'noisemaker'
+  | 'spikeTrap'
+  | 'cloth'
+  | 'scrap';
 
 type InspectedTarget =
   | { kind: 'hotbar'; slotIdx: 0 | 1 | 2 }
@@ -90,7 +106,7 @@ const STACKABLE_META: Record<StackableId, StackableMeta> = {
     accentHex: '#10B981',
     description: 'Sealed mall food-court rations that restore hunger and stamina recovery.',
     effectLine: '+35 Hunger · +5 HP',
-    usageHint: 'Press [F] in live gameplay or quick-give to Core allies',
+    usageHint: 'Press [Z] in live gameplay or quick-give to Core allies',
     droppableKind: 'food',
   },
   reviveKit: {
@@ -114,6 +130,18 @@ const STACKABLE_META: Record<StackableId, StackableMeta> = {
     usageHint: 'Press [C] in live gameplay to throw along your aim vector',
     droppableKind: 'noisemaker',
   },
+  spikeTrap: {
+    id: 'spikeTrap',
+    name: 'Floor Spike Trap',
+    shortName: 'Trap [B]',
+    category: 'Deployable Defense',
+    accentHex: '#F59E0B',
+    description:
+      'Spring-loaded steel spikes for defending escalators, store doorways, and Day 7 Extraction.',
+    effectLine: '45 DMG + 2.5s slow · 3 charges (max 4 active)',
+    usageHint: 'Press [B] in live gameplay to place on the floor ahead of you',
+    droppableKind: 'spike_trap',
+  },
   cloth: {
     id: 'cloth',
     name: 'Cloth Bolts',
@@ -121,7 +149,7 @@ const STACKABLE_META: Record<StackableId, StackableMeta> = {
     category: 'Crafting Material',
     accentHex: '#94A3B8',
     description: 'Clean fabric salvaged from Clothing, Bookstore, Mattress, and Lounge shelves.',
-    effectLine: 'Used in Bandages, Medkits & Lures',
+    effectLine: 'Used in Bandages, Medkits, Lures & Traps',
     usageHint: 'Spend in Field Crafting (right panel)',
     droppableKind: 'cloth',
   },
@@ -132,7 +160,7 @@ const STACKABLE_META: Record<StackableId, StackableMeta> = {
     category: 'Crafting Material',
     accentHex: '#94A3B8',
     description: 'Hardware fasteners and alloy plates from Hardware, Electronics, Rats, and Zombies.',
-    effectLine: 'Used in Medkits, Lures & [MK-II] Upgrades',
+    effectLine: 'Used in Medkits, Lures, Traps & [MK-II] Upgrades',
     usageHint: 'Spend in Field Crafting (right panel)',
     droppableKind: 'scrap',
   },
@@ -150,6 +178,8 @@ function renderStackIcon(id: StackableId, className = 'w-4 h-4') {
       return <HeartPulse className={`${className} text-emerald-400`} />;
     case 'noisemaker':
       return <BellRing className={`${className} text-amber-400`} />;
+    case 'spikeTrap':
+      return <ShieldAlert className={`${className} text-amber-400`} />;
     case 'cloth':
       return <Scissors className={`${className} text-slate-300`} />;
     case 'scrap':
@@ -165,6 +195,8 @@ function renderRecipeIcon(id: CraftRecipeId) {
       return <ShieldPlus className="w-4 h-4 text-emerald-400 shrink-0" />;
     case 'noisemaker_lure':
       return <BellRing className="w-4 h-4 text-amber-400 shrink-0" />;
+    case 'spike_trap':
+      return <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />;
     case 'reinforced_melee':
       return <Hammer className="w-4 h-4 text-amber-400 shrink-0" />;
   }
@@ -187,6 +219,7 @@ export function InventoryModal() {
   const medkitCount = useGameStore((s) => s.medkitCount);
   const reviveKitCount = useGameStore((s) => s.reviveKitCount);
   const noisemakerCount = useGameStore((s) => s.noisemakerCount);
+  const spikeTrapCount = useGameStore((s) => s.spikeTrapCount);
   const clothCount = useGameStore((s) => s.clothCount);
   const scrapCount = useGameStore((s) => s.scrapCount);
   const hp = useGameStore((s) => s.hp);
@@ -246,13 +279,23 @@ export function InventoryModal() {
     food: foodCount,
     reviveKit: reviveKitCount,
     noisemaker: noisemakerCount,
+    spikeTrap: spikeTrapCount,
     cloth: clothCount,
     scrap: scrapCount,
   };
 
   // Stackable tiles displayed in the 4-column grid WITHOUT eating weapon slots
   const visibleStackTiles: StackableId[] = (
-    ['medkit', 'bandage', 'food', 'reviveKit', 'noisemaker', 'cloth', 'scrap'] as StackableId[]
+    [
+      'medkit',
+      'bandage',
+      'food',
+      'reviveKit',
+      'noisemaker',
+      'spikeTrap',
+      'cloth',
+      'scrap',
+    ] as StackableId[]
   ).filter((id) => {
     if (id === 'cloth' || id === 'scrap') return true; // Always show crafting material counters in grid
     return stackCounts[id] > 0;
@@ -739,7 +782,11 @@ export function InventoryModal() {
                     <div className="flex items-center justify-between gap-1">
                       {renderStackIcon(id, 'w-3.5 h-3.5')}
                       <span className="font-mono-num text-[9px] uppercase text-slate-500">
-                        {id === 'cloth' || id === 'scrap' ? 'MAT' : id === 'noisemaker' ? 'TAC' : 'SUP'}
+                        {id === 'cloth' || id === 'scrap'
+                          ? 'MAT'
+                          : id === 'noisemaker' || id === 'spikeTrap'
+                            ? 'TAC'
+                            : 'SUP'}
                       </span>
                     </div>
 
@@ -759,13 +806,15 @@ export function InventoryModal() {
                                 ? 'POOL'
                                 : id === 'noisemaker'
                                   ? '6s'
-                                  : 'CRAFT'}
+                                  : id === 'spikeTrap'
+                                    ? '3x45D'
+                                    : 'CRAFT'}
                       </span>
                       <span
                         className={`font-mono-num text-[11px] font-bold ${
                           isZero
                             ? 'text-slate-600'
-                            : id === 'noisemaker'
+                            : id === 'noisemaker' || id === 'spikeTrap'
                               ? 'text-amber-300'
                               : id === 'cloth' || id === 'scrap'
                                 ? 'text-slate-200'
@@ -1176,7 +1225,7 @@ export function InventoryModal() {
                         : 'bg-white/6 text-slate-500 cursor-not-allowed'
                     }`}
                   >
-                    Use [F]
+                    Use [Z]
                   </button>
                 )}
 
@@ -1217,6 +1266,12 @@ export function InventoryModal() {
                 {inspectedStackId === 'noisemaker' && (
                   <span className="text-[11px] font-mono-num text-amber-300 px-2.5 py-1.5 rounded-lg bg-amber-500/12 border border-amber-400/30">
                     Press [C] in world to throw
+                  </span>
+                )}
+
+                {inspectedStackId === 'spikeTrap' && (
+                  <span className="text-[11px] font-mono-num text-amber-300 px-2.5 py-1.5 rounded-lg bg-amber-500/12 border border-amber-400/30">
+                    Press [B] in world to place on floor
                   </span>
                 )}
 

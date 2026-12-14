@@ -8,6 +8,7 @@ import {
   getRingGeo,
   UNIT_CYL_GEO,
 } from '../meshes/sharedAssets';
+import { getFlashlightConeTexture } from '../meshes/bakedLighting';
 import {
   ATRIUM_HALF_Z,
   COLLIDERS_BY_FLOOR,
@@ -61,6 +62,7 @@ import {
   BLEEDOUT_DURATION_SECONDS,
   EXTRACTION_HOLD_SECONDS,
   useGameStore,
+  type ActiveMallEvent,
   type BotAiState,
   type DamageDirection,
   type InteractionPrompt,
@@ -68,6 +70,7 @@ import {
   type SquadmateStatus,
   type SurvivorDisposition,
 } from '../store/useGameStore';
+import { DIFFICULTIES, type DifficultyId } from '../data/difficulty';
 import { PlayerMesh, type PlayerAnimState } from '../meshes/PlayerMesh';
 import { FirstPersonViewmodel } from '../meshes/FirstPersonViewmodel';
 import { EnemyMesh } from '../meshes/EnemyMesh';
@@ -77,22 +80,31 @@ import { MallEnvironment } from './MallEnvironment';
 import {
   playAoeSlamImpact,
   playAoeSlamWarning,
+  playCreatureVocal,
   playEmptyClick,
   playExtractionPulse,
   playExtractionVictory,
+  playFlareIgnite,
+  playFlashlightClick,
   playFootstep,
   playGunshot,
+  playHeartbeat,
   playHitConfirm,
+  playLockdownAlarm,
   playLootChime,
+  playMallPaChime,
   playMeleeSwing,
   playNightfallSiren,
   playNoisemakerBeep,
   playPacifySuccess,
   playPlayerHurt,
+  playPowerOutage,
   playReload,
   playRestChime,
   playReviveComplete,
   playTauntShout,
+  playTrapDeploy,
+  playTrapSnap,
 } from '../audio/sfx';
 
 const STAGE1_SPRITE_POOL_SIZE = 28;
@@ -102,6 +114,15 @@ const EXFIL_CORE_GEO = new THREE.CylinderGeometry(0.45, 0.72, 24, 14, 1, true);
 const EXFIL_RING_GEO = new THREE.RingGeometry(EXFIL_RADIUS - 0.28, EXFIL_RADIUS, 44);
 const EXFIL_PULSE_RING_GEO = new THREE.RingGeometry(0.65, 0.92, 36);
 const EXFIL_DISC_GEO = new THREE.CircleGeometry(EXFIL_RADIUS, 36);
+
+// Soft translucent volumetric cone geometry for [L] tactical flashlight (apex at origin, extends along +Z for lookAt)
+const FLASHLIGHT_CONE_LEN = 12.5;
+const FLASHLIGHT_CONE_GEO = (() => {
+  const g = new THREE.CylinderGeometry(0.14, 2.95, FLASHLIGHT_CONE_LEN, 20, 1, true);
+  g.translate(0, -FLASHLIGHT_CONE_LEN / 2, 0);
+  g.rotateX(-Math.PI / 2);
+  return g;
+})();
 
 let cachedAmberDiamondMat: THREE.SpriteMaterial | null = null;
 function getAmberDiamondSpriteMaterial(): THREE.SpriteMaterial {
@@ -225,6 +246,7 @@ interface RoamerEntity {
   sidestepTimer: number;
   sidestepX: number;
   sidestepZ: number;
+  slowTimer: number;
 }
 
 interface SquadBotEntity {
@@ -298,7 +320,13 @@ interface SupplyDrop {
   y: number;
   z: number;
   floor: FloorNumber;
-  kind: 'guardian_ammo' | 'minor_scrap' | 'zombie_loot' | 'thief_recovery';
+  kind:
+    | 'guardian_ammo'
+    | 'minor_scrap'
+    | 'zombie_loot'
+    | 'brute_stash'
+    | 'raider_cache'
+    | 'thief_recovery';
   label: string;
   ammoAmount: number;
   foodAmount: number;
@@ -323,6 +351,24 @@ interface ActiveLure {
   landed: boolean;
 }
 
+interface ActiveSpikeTrap {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  floor: FloorNumber;
+  charges: number;
+  cooldown: number;
+}
+
+interface ActiveSupplyFlare {
+  x: number;
+  y: number;
+  z: number;
+  floor: FloorNumber;
+  remaining: number;
+}
+
 interface BulletTracer {
   id: number;
   start: [number, number, number];
@@ -334,6 +380,24 @@ interface BulletTracer {
 const AOE_TELEGRAPH_DURATION = 1.5;
 const LURE_DURATION = 6.0;
 const LURE_DISTRACT_RADIUS = 24;
+const MAX_ACTIVE_TRAPS = 4;
+const SPIKE_TRAP_DAMAGE = 45;
+const SPIKE_TRAP_SLOW_DURATION = 2.5;
+const SPIKE_TRAP_RADIUS = 1.28;
+
+const TRAP_BASE_GEO = getBoxGeo(1.05, 0.06, 1.05);
+const TRAP_TRIM_GEO = getBoxGeo(1.12, 0.03, 0.12);
+const TRAP_SPIKE_GEO = new THREE.ConeGeometry(0.065, 0.28, 5);
+const TRAP_LED_GEO = getBoxGeo(0.14, 0.06, 0.14);
+const TRAP_BASE_MAT = getLambertMat('#1E293B');
+const TRAP_TRIM_MAT = getLambertMat('#F59E0B', '#D97706', 0.4);
+const TRAP_SPIKE_MAT = getLambertMat('#CBD5E1');
+const TRAP_LED_MAT = getLambertMat('#FBBF24', '#F59E0B', 1.5);
+const FLARE_PILLAR_GEO = new THREE.CylinderGeometry(0.28, 0.55, 7.2, 12, 1, true);
+const FLARE_RING_GEO = getRingGeo(0.95, 1.28, 24);
+const FLARE_PILLAR_MAT = getBasicMat('#10B981', 0.26, true, false);
+const FLARE_RING_MAT = getBasicMat('#34D399', 0.72, true, false);
+let trapIdSeq = 1;
 
 const CLOTH_STORE_IDS = new Set([
   'clothing',
@@ -552,26 +616,81 @@ let survivorNameIdx = 0;
 let dropIdSeq = 1;
 let tracerIdSeq = 1;
 
-function spawnRoamer(kind: RoamerKind, floor: FloorNumber = 1): RoamerEntity {
-  const [x, z] = randomWalkablePointOnFloor(floor);
-  const maxHp =
-    kind === 'rat' ? 20 : kind === 'zombie' ? 58 : kind === 'survivor_thief' ? 68 : 75;
+const MAX_ACTIVE_DROPS = 28;
+
+function pickSafeSpawnPointOnFloor(
+  floor: FloorNumber,
+  avoidX?: number,
+  avoidZ?: number,
+  minDist = 14
+): [number, number] {
+  let best = randomWalkablePointOnFloor(floor);
+  if (avoidX === undefined || avoidZ === undefined) return best;
+  let bestScore = -1;
+  for (let i = 0; i < 12; i++) {
+    const cand = randomWalkablePointOnFloor(floor);
+    const d = Math.hypot(cand[0] - avoidX, cand[1] - avoidZ);
+    // Prefer a sweet spot 15m–36m from the player so enemies stream in naturally without popping in face
+    if (d >= minDist && d <= 36) {
+      return cand;
+    }
+    const score = d >= minDist ? 100 - Math.abs(d - 24) : d;
+    if (score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+function spawnRoamer(
+  kind: RoamerKind,
+  floor: FloorNumber = 1,
+  avoidPos?: [number, number],
+  difficultyId?: DifficultyId
+): RoamerEntity {
+  const diff = DIFFICULTIES[difficultyId ?? useGameStore.getState().difficulty];
+  const [x, z] = avoidPos
+    ? pickSafeSpawnPointOnFloor(floor, avoidPos[0], avoidPos[1], 14)
+    : randomWalkablePointOnFloor(floor);
+  const baseHp =
+    kind === 'rat'
+      ? 22
+      : kind === 'zombie'
+        ? 58
+        : kind === 'feral_runner'
+          ? 46
+          : kind === 'infected_brute'
+            ? 115
+            : kind === 'mall_raider'
+              ? 72
+              : kind === 'survivor_thief'
+                ? 68
+                : 75;
   const isSurvivor = kind === 'survivor_helpful' || kind === 'survivor_thief';
+  const maxHp = isSurvivor ? baseHp : Math.max(14, Math.round(baseHp * diff.enemyHpMult));
+  const isRaider = kind === 'mall_raider';
   const name = isSurvivor
     ? SURVIVOR_NAMES[survivorNameIdx++ % SURVIVOR_NAMES.length]
     : kind === 'rat'
       ? 'Mall Rat'
-      : 'Roaming Zombie';
+      : kind === 'feral_runner'
+        ? 'Feral Sprinter'
+        : kind === 'infected_brute'
+          ? 'Atrium Brute'
+          : isRaider
+            ? 'Mall Raider'
+            : 'Roaming Zombie';
 
   return {
     id: `roamer-${roamerIdSeq++}`,
     name,
     kind,
-    disposition: kind === 'survivor_helpful' ? 'friendly' : 'thief',
-    goodwill: kind === 'survivor_helpful' ? 55 : 15,
+    disposition: kind === 'survivor_helpful' ? 'friendly' : isRaider ? 'hostile' : 'thief',
+    goodwill: kind === 'survivor_helpful' ? 55 : isRaider ? 0 : 15,
     giftsReceived: 0,
     taskAssisted: false,
-    hostileWeapon: null,
+    hostileWeapon: isRaider ? (Math.random() < 0.55 ? 'pistol_9mm' : 'crowbar') : null,
     x,
     y: FLOOR_Y[floor],
     z,
@@ -609,35 +728,69 @@ function spawnRoamer(kind: RoamerKind, floor: FloorNumber = 1): RoamerEntity {
     sidestepTimer: 0,
     sidestepX: 0,
     sidestepZ: 0,
+    slowTimer: 0,
   };
 }
 
-function createInitialRoamers(): RoamerEntity[] {
+function createInitialRoamers(difficultyId?: DifficultyId): RoamerEntity[] {
+  const diffId = difficultyId ?? useGameStore.getState().difficulty;
+  const diff = DIFFICULTIES[diffId];
+  const caps = diff.dayCaps;
   const list: RoamerEntity[] = [];
-  // Floor 1 Central Atrium
-  for (let i = 0; i < 4; i++) list.push(spawnRoamer('rat', 1));
-  for (let i = 0; i < 4; i++) list.push(spawnRoamer('zombie', 1));
-  list.push(spawnRoamer('survivor_helpful', 1));
-  list.push(spawnRoamer('survivor_helpful', 1));
-  list.push(spawnRoamer('survivor_thief', 1));
-  list.push(spawnRoamer('survivor_thief', 1));
-  // Floor 2 Mezzanine Balcony (culled when inactive)
-  for (let i = 0; i < 2; i++) list.push(spawnRoamer('rat', 2));
-  for (let i = 0; i < 3; i++) list.push(spawnRoamer('zombie', 2));
-  list.push(spawnRoamer('survivor_helpful', 2));
-  list.push(spawnRoamer('survivor_helpful', 2));
-  list.push(spawnRoamer('survivor_thief', 2));
-  // Floor 3 Mezzanine Balcony (culled when inactive)
-  for (let i = 0; i < 2; i++) list.push(spawnRoamer('rat', 3));
-  for (let i = 0; i < 3; i++) list.push(spawnRoamer('zombie', 3));
-  list.push(spawnRoamer('survivor_helpful', 3));
-  list.push(spawnRoamer('survivor_thief', 3));
-  list.push(spawnRoamer('survivor_thief', 3));
+
+  const pushHostiles = (fl: FloorNumber, scale: number, avoid?: [number, number]) => {
+    const nRats = Math.max(1, Math.round(caps.rat * scale));
+    const nZom = Math.max(1, Math.round(caps.zombie * scale));
+    const nFer = Math.max(0, Math.round(caps.feral_runner * scale));
+    const nRaid = Math.max(0, Math.round(caps.mall_raider * scale));
+    const nBrute = Math.max(0, Math.round(caps.infected_brute * (fl === 3 ? Math.max(1, scale) : scale)));
+    for (let i = 0; i < nRats; i++) list.push(spawnRoamer('rat', fl, avoid, diffId));
+    for (let i = 0; i < nZom; i++) list.push(spawnRoamer('zombie', fl, avoid, diffId));
+    for (let i = 0; i < nFer; i++) list.push(spawnRoamer('feral_runner', fl, avoid, diffId));
+    for (let i = 0; i < nRaid; i++) list.push(spawnRoamer('mall_raider', fl, avoid, diffId));
+    for (let i = 0; i < nBrute; i++) list.push(spawnRoamer('infected_brute', fl, avoid, diffId));
+  };
+
+  // Floor 1 Central Atrium (keep initial spawns at least 14m from center spawn [0, 0])
+  pushHostiles(1, 1.0, [0, 0]);
+  list.push(spawnRoamer('survivor_helpful', 1, undefined, diffId));
+  list.push(spawnRoamer('survivor_helpful', 1, undefined, diffId));
+  list.push(spawnRoamer('survivor_thief', 1, undefined, diffId));
+  list.push(spawnRoamer('survivor_thief', 1, undefined, diffId));
+
+  // Floor 2 & Floor 3 Mezzanines (calmer background fill scaled to difficulty)
+  pushHostiles(2, 0.78);
+  list.push(spawnRoamer('survivor_helpful', 2, undefined, diffId));
+  list.push(spawnRoamer('survivor_helpful', 2, undefined, diffId));
+  list.push(spawnRoamer('survivor_thief', 2, undefined, diffId));
+
+  pushHostiles(3, 0.85);
+  list.push(spawnRoamer('survivor_helpful', 3, undefined, diffId));
+  list.push(spawnRoamer('survivor_thief', 3, undefined, diffId));
+  list.push(spawnRoamer('survivor_thief', 3, undefined, diffId));
+
   return list;
 }
 
 function isSurvivorEntity(r: RoamerEntity): boolean {
   return r.kind === 'survivor_helpful' || r.kind === 'survivor_thief';
+}
+
+function isInfectedRoamer(r: RoamerEntity): boolean {
+  return (
+    r.kind === 'rat' ||
+    r.kind === 'zombie' ||
+    r.kind === 'feral_runner' ||
+    r.kind === 'infected_brute'
+  );
+}
+
+function isHostileRoamer(r: RoamerEntity): boolean {
+  return (
+    isInfectedRoamer(r) ||
+    r.kind === 'mall_raider' ||
+    (isSurvivorEntity(r) && r.disposition === 'hostile')
+  );
 }
 
 const SupplyDropVisual = memo(function SupplyDropVisual({ drop }: { drop: SupplyDrop }) {
@@ -653,11 +806,15 @@ const SupplyDropVisual = memo(function SupplyDropVisual({ drop }: { drop: Supply
       ? '#10B981'
       : drop.kind === 'guardian_ammo'
         ? '#38BDF8'
-        : drop.kind === 'thief_recovery'
-          ? '#F59E0B'
-          : drop.kind === 'zombie_loot'
-            ? '#22C55E'
-            : '#A855F7';
+        : drop.kind === 'brute_stash'
+          ? '#A855F7'
+          : drop.kind === 'raider_cache'
+            ? '#F97316'
+            : drop.kind === 'thief_recovery'
+              ? '#F59E0B'
+              : drop.kind === 'zombie_loot'
+                ? '#22C55E'
+                : '#EAB308';
 
   const ringMat = getBasicMat(color, 0.8);
   const boxMat = getLambertMat(color, color, 0.75);
@@ -745,12 +902,64 @@ const NoisemakerLureVisual = memo(function NoisemakerLureVisual({
   );
 });
 
+const SpikeTrapVisual = memo(function SpikeTrapVisual({ trap }: { trap: ActiveSpikeTrap }) {
+  const spikeOffsets: [number, number][] = [
+    [0, 0],
+    [-0.3, -0.3],
+    [0.3, -0.3],
+    [-0.3, 0.3],
+    [0.3, 0.3],
+  ];
+  return (
+    <group position={[trap.x, trap.y, trap.z]}>
+      <mesh position={[0, 0.03, 0]} geometry={TRAP_BASE_GEO} material={TRAP_BASE_MAT} />
+      <mesh position={[0, 0.055, -0.48]} geometry={TRAP_TRIM_GEO} material={TRAP_TRIM_MAT} />
+      <mesh position={[0, 0.055, 0.48]} geometry={TRAP_TRIM_GEO} material={TRAP_TRIM_MAT} />
+      {spikeOffsets.map(([ox, oz], idx) => (
+        <mesh
+          key={idx}
+          position={[ox, 0.17, oz]}
+          geometry={TRAP_SPIKE_GEO}
+          material={TRAP_SPIKE_MAT}
+        />
+      ))}
+      <mesh position={[0.42, 0.075, 0]} geometry={TRAP_LED_GEO} material={TRAP_LED_MAT} />
+    </group>
+  );
+});
+
+const SupplyFlareVisual = memo(function SupplyFlareVisual({
+  flare,
+}: {
+  flare: ActiveSupplyFlare;
+}) {
+  const ringRef = useRef<THREE.Mesh>(null);
+  useFrame((state) => {
+    if (!ringRef.current) return;
+    const pulse = (state.clock.elapsedTime * 1.4) % 1;
+    const s = 0.8 + pulse * 1.9;
+    ringRef.current.scale.set(s, s, 1);
+  });
+  return (
+    <group position={[flare.x, flare.y, flare.z]}>
+      <mesh position={[0, 3.6, 0]} geometry={FLARE_PILLAR_GEO} material={FLARE_PILLAR_MAT} />
+      <mesh
+        ref={ringRef}
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, 0.06, 0]}
+        geometry={FLARE_RING_GEO}
+        material={FLARE_RING_MAT}
+      />
+    </group>
+  );
+});
+
 export interface MallWorldProps {
   isSoftwareGl: boolean;
 }
 
 export function MallWorld({ isSoftwareGl }: MallWorldProps) {
-  const { camera, gl } = useThree();
+  const { camera, gl, setDpr } = useThree();
   const status = useGameStore((s) => s.status);
   const gfxMode = useGameStore((s) => s.gfxMode);
   const cameraMode = useGameStore((s) => s.cameraMode);
@@ -766,9 +975,14 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
   const testRespawnAllyCounter = useGameStore((s) => s.testRespawnAllyCounter);
   const playerDowned = useGameStore((s) => s.playerDowned);
   const currentFloor = useGameStore((s) => s.currentFloor);
+  const phase = useGameStore((s) => s.phase);
+  const activeMallEvent = useGameStore((s) => s.activeMallEvent);
 
   const useSoftShadow = gfxMode !== 'potato';
   const enableDynamicLights = gfxMode === 'normal';
+  const enableRealShadows = gfxMode !== 'potato' && !isSoftwareGl;
+  const shadowMapSize = 1024;
+  const isDarkPhase = phase === 'NIGHT' || activeMallEvent?.kind === 'power_outage';
   const marksmanTagDistSq =
     gfxMode === 'potato' ? 24 * 24 : gfxMode === 'balanced' ? 34 * 34 : 48 * 48;
   const activeWeaponInstance = slots[activeSlot];
@@ -832,14 +1046,48 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
   const luresRef = useRef<ActiveLure[]>([]);
   const [activeLures, setActiveLures] = useState<ActiveLure[]>([]);
   const lureGroupRefs = useRef<Record<number, THREE.Group | null>>({});
+  const trapsRef = useRef<ActiveSpikeTrap[]>([]);
+  const [activeTraps, setActiveTraps] = useState<ActiveSpikeTrap[]>([]);
+  const activeFlareRef = useRef<ActiveSupplyFlare | null>(null);
+  const [activeFlare, setActiveFlare] = useState<ActiveSupplyFlare | null>(null);
+  const flashlightRef = useRef<THREE.SpotLight>(null);
+  const flashlightConeRef = useRef<THREE.Mesh>(null);
+  const flashlightConeMat = useMemo(
+    () =>
+      new THREE.MeshBasicMaterial({
+        map: getFlashlightConeTexture(),
+        color: '#FFF4DC',
+        transparent: true,
+        opacity: 0.12,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    []
+  );
+  useEffect(() => () => flashlightConeMat.dispose(), [flashlightConeMat]);
+  const flashlightTarget = useMemo(() => new THREE.Object3D(), []);
+  const cameraShakeRef = useRef(0);
+  const vocalTimerRef = useRef(3.2);
+  const paChimeTimerRef = useRef(26.0);
+  const heartbeatTimerRef = useRef(0.6);
+  const nightEventTriggeredDayRef = useRef(0);
+  const nightEventDelayRef = useRef(0);
+  const activeEventTimerRef = useRef(0);
+  const activeEventMetaRef = useRef<ActiveMallEvent | null>(null);
   const [lootedShelves, setLootedShelves] = useState<Record<string, boolean>>({});
   const lootedShelvesRef = useRef<Record<string, boolean>>({});
   const [tracers, setTracers] = useState<BulletTracer[]>([]);
   const [, forceVisualTick] = useState(0);
+  const lastEntityStructSigRef = useRef('');
   const hudSyncAccum = useRef(0);
   const frameCountRef = useRef(0);
   const fpsFramesRef = useRef(0);
   const fpsAccumRef = useRef(0);
+  const dprWindowFramesRef = useRef(0);
+  const dprWindowAccumRef = useRef(0);
+  const dprHealthyStreakRef = useRef(0);
+  const dynamicDprRef = useRef(1.0);
   const playerBleedoutRef = useRef(BLEEDOUT_DURATION_SECONDS);
   const wasPlayerDownedRef = useRef(false);
   const playerDraggedByRef = useRef<string | null>(null);
@@ -854,6 +1102,47 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
   const lastProcessedRespawnAlly = useRef(0);
   const lastZoneCalloutRef = useRef('');
   const extractionActive = useGameStore((s) => s.extractionActive);
+  const flashlightOn = useGameStore((s) => s.flashlightOn);
+
+  // Sync preset base DPR on preset switch (zero WebGL context reset)
+  useEffect(() => {
+    const nativeDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 2 : 2;
+    const target = isSoftwareGl
+      ? 1.0
+      : gfxMode === 'potato'
+        ? 1.0
+        : gfxMode === 'balanced'
+          ? Math.min(nativeDpr, 1.15)
+          : Math.min(nativeDpr, 1.35);
+    dynamicDprRef.current = target;
+    dprWindowFramesRef.current = 0;
+    dprWindowAccumRef.current = 0;
+    dprHealthyStreakRef.current = 0;
+    setDpr(target);
+    WORLD_TELEMETRY.activeDpr = target;
+  }, [gfxMode, isSoftwareGl, setDpr]);
+
+  // Configure player flashlight real-time shadow budget (1024px on BALANCED & NORMAL, instant toggle refresh)
+  useEffect(() => {
+    const fl = flashlightRef.current;
+    if (!fl) return;
+    const shouldCast = enableRealShadows && flashlightOn;
+    fl.castShadow = shouldCast;
+    fl.shadow.bias = -0.0004;
+    fl.shadow.normalBias = 0.03;
+    fl.shadow.camera.near = 0.45;
+    fl.shadow.camera.far = 36;
+    fl.shadow.camera.updateProjectionMatrix();
+    if (fl.shadow.mapSize.x !== shadowMapSize || fl.shadow.mapSize.y !== shadowMapSize) {
+      fl.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+      if (fl.shadow.map) {
+        fl.shadow.map.dispose();
+        fl.shadow.map = null;
+      }
+    }
+    fl.shadow.needsUpdate = true;
+    gl.shadowMap.needsUpdate = true;
+  }, [gl, enableRealShadows, flashlightOn, shadowMapSize]);
   const stage1SpriteRefs = useRef<(THREE.Sprite | null)[]>([]);
   const stage1DiamondMat = useMemo(() => getAmberDiamondSpriteMaterial(), []);
   const exfilPillarMatRef = useRef<THREE.MeshBasicMaterial>(null);
@@ -864,6 +1153,10 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
   const extractionProgressRef = useRef(0);
   const extractionPulseTimerRef = useRef(0);
   const extractionAlertTimerRef = useRef(0);
+
+  const triggerCameraShake = (amount: number) => {
+    cameraShakeRef.current = Math.min(1.0, Math.max(cameraShakeRef.current, amount));
+  };
 
   // SAFEGUARD #2: Automatically release Pointer Lock whenever Game Over / Victory / Title appears
   useEffect(() => {
@@ -1223,9 +1516,18 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
     setDrops([]);
     luresRef.current = [];
     setActiveLures([]);
+    trapsRef.current = [];
+    setActiveTraps([]);
+    activeFlareRef.current = null;
+    setActiveFlare(null);
+    WORLD_TELEMETRY.activeFlare = null;
+    activeEventTimerRef.current = 0;
+    activeEventMetaRef.current = null;
+    nightEventDelayRef.current = 0;
     extractionProgressRef.current = 0;
 
     const store = useGameStore.getState();
+    const diff = DIFFICULTIES[store.difficulty];
     if (dayResetCounter > 0 && store.day === 1 && store.phase === 'DAY') {
       playerPos.current.set(0, 0, 0);
       playerVelY.current = 0;
@@ -1236,25 +1538,53 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       tauntCooldownRef.current = 0;
       playerDraggingAllyIdRef.current = null;
       focusTargetPointRef.current = null;
-      roamersRef.current = createInitialRoamers();
+      nightEventTriggeredDayRef.current = 0;
+      roamersRef.current = createInitialRoamers(store.difficulty);
       squadRef.current = createInitialCoreSquad(store.coreAiArchetypes);
       lastZoneCalloutRef.current = '';
       store.syncSquadMembersHud(buildSquadHudSnapshot());
     } else {
       // Dawn reset (Days 2–7): Recruited survivors & Core Quad persist across days!
       const alive = roamersRef.current.filter((r) => r.alive);
+      const pAvoid: [number, number] = [playerPos.current.x, playerPos.current.z];
+      const pFloorNow = getFloorFromY(playerPos.current.y);
+      const caps = diff.dayCaps;
       for (const fl of [1, 2, 3] as FloorNumber[]) {
-        const targetR = fl === 1 ? 4 : 2;
-        const targetZ = fl === 1 ? 4 : 3;
+        const avoid = fl === pFloorNow ? pAvoid : undefined;
+        const scale = fl === 1 ? 1.0 : 0.8;
+        const targetR = Math.max(1, Math.round(caps.rat * scale));
+        const targetZ = Math.max(1, Math.round(caps.zombie * scale));
+        const targetF = Math.max(0, Math.round(caps.feral_runner * scale));
+        const targetRaider = Math.max(0, Math.round(caps.mall_raider * scale));
+        const targetBrute = Math.max(
+          0,
+          Math.round(caps.infected_brute * (fl === 3 || store.day >= 4 ? 1.0 : scale))
+        );
         const targetS = fl === 1 ? 4 : 3;
         while (alive.filter((r) => r.floor === fl && r.kind === 'rat').length < targetR) {
-          alive.push(spawnRoamer('rat', fl));
+          alive.push(spawnRoamer('rat', fl, avoid, store.difficulty));
         }
         while (alive.filter((r) => r.floor === fl && r.kind === 'zombie').length < targetZ) {
-          alive.push(spawnRoamer('zombie', fl));
+          alive.push(spawnRoamer('zombie', fl, avoid, store.difficulty));
+        }
+        while (alive.filter((r) => r.floor === fl && r.kind === 'feral_runner').length < targetF) {
+          alive.push(spawnRoamer('feral_runner', fl, avoid, store.difficulty));
+        }
+        while (alive.filter((r) => r.floor === fl && r.kind === 'mall_raider').length < targetRaider) {
+          alive.push(spawnRoamer('mall_raider', fl, avoid, store.difficulty));
+        }
+        while (alive.filter((r) => r.floor === fl && r.kind === 'infected_brute').length < targetBrute) {
+          alive.push(spawnRoamer('infected_brute', fl, avoid, store.difficulty));
         }
         while (alive.filter((r) => r.floor === fl && isSurvivorEntity(r)).length < targetS) {
-          alive.push(spawnRoamer(Math.random() < 0.5 ? 'survivor_helpful' : 'survivor_thief', fl));
+          alive.push(
+            spawnRoamer(
+              Math.random() < 0.5 ? 'survivor_helpful' : 'survivor_thief',
+              fl,
+              undefined,
+              store.difficulty
+            )
+          );
         }
       }
       roamersRef.current = alive;
@@ -1286,7 +1616,15 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
 
   const spawnDrop = (drop: Omit<SupplyDrop, 'id'>) => {
     const next: SupplyDrop = { ...drop, id: `drop-${dropIdSeq++}` };
-    dropsRef.current = [...dropsRef.current, next];
+    const updated = [...dropsRef.current, next];
+    if (updated.length > MAX_ACTIVE_DROPS) {
+      // Keep guardian full refills & revive kits first; trim oldest minor roamer drops
+      const pruneIdx = updated.findIndex(
+        (d) => !d.isFullRefill && !(d.reviveKitAmount && d.reviveKitAmount > 0)
+      );
+      updated.splice(pruneIdx >= 0 ? pruneIdx : 0, 1);
+    }
+    dropsRef.current = updated;
     setDrops(dropsRef.current);
   };
 
@@ -1520,6 +1858,8 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         foodAmount: g.store.lootTheme === 'food' ? 3 : 1,
         bandageAmount: isMedicalVault ? 2 : 1,
         reviveKitAmount: reviveKits,
+        clothAmount: 2,
+        scrapAmount: 3,
         isFullRefill: true,
       });
     } else if (fromPlayer) {
@@ -1572,12 +1912,16 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       playLootChime();
     }
 
-    const { sx, sy } = projectToScreen(r.x, r.y + (r.kind === 'rat' ? 0.65 : 1.9), r.z);
+    const { sx, sy } = projectToScreen(
+      r.x,
+      r.y + (r.kind === 'rat' ? 0.65 : r.kind === 'infected_brute' ? 2.35 : 1.9),
+      r.z
+    );
     store.pushDamagePopup(
       `-${dmg}`,
       sx,
       sy,
-      !fromPlayer ? '#2DD4BF' : r.disposition === 'friendly' ? '#38BDF8' : '#FFFFFF',
+      !fromPlayer ? '#2DD4BF' : isSurvivorEntity(r) && r.disposition === 'friendly' ? '#38BDF8' : '#FFFFFF',
       dmg >= 45
     );
 
@@ -1602,8 +1946,8 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         store.closeSurvivorDialog();
       }
 
-      // Task Assistance: clearing zombie/rat near an Atrium Survivor on the SAME floor!
-      if ((r.kind === 'zombie' || r.kind === 'rat') && fromPlayer) {
+      // Task Assistance: clearing any hostile roamer near an Atrium Survivor on the SAME floor!
+      if ((isInfectedRoamer(r) || r.kind === 'mall_raider') && fromPlayer) {
         for (const other of roamersRef.current) {
           if (!other.alive || !isSurvivorEntity(other) || other.floor !== r.floor) continue;
           const distToThreat = Math.hypot(other.x - r.x, other.z - r.z);
@@ -1626,6 +1970,9 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         }
       }
 
+      const lootMult = DIFFICULTIES[store.difficulty].lootBonusMult;
+      const scaleLoot = (n: number) => Math.max(1, Math.round(n * lootMult));
+
       if (r.kind === 'rat') {
         spawnDrop({
           x: r.x,
@@ -1633,11 +1980,12 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
           z: r.z,
           floor: r.floor,
           kind: 'minor_scrap',
-          label: 'Rat Scrap (+1 Scrap & Ammo)',
-          ammoAmount: 6,
+          label: 'Rat Scrap (Scrap, Cloth & Ammo)',
+          ammoAmount: scaleLoot(6),
           foodAmount: 0,
           bandageAmount: 0,
-          scrapAmount: 1,
+          clothAmount: scaleLoot(1),
+          scrapAmount: scaleLoot(1),
         });
       } else if (r.kind === 'zombie') {
         spawnDrop({
@@ -1646,11 +1994,59 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
           z: r.z,
           floor: r.floor,
           kind: 'zombie_loot',
-          label: 'Zombie Loot (+2 Scrap, Ammo & Bandage)',
-          ammoAmount: 10,
+          label: 'Zombie Loot (Scrap, Cloth, Ammo & Bandage)',
+          ammoAmount: scaleLoot(10),
           foodAmount: 0,
           bandageAmount: 1,
-          scrapAmount: 2,
+          clothAmount: scaleLoot(1),
+          scrapAmount: scaleLoot(2),
+        });
+      } else if (r.kind === 'feral_runner') {
+        spawnDrop({
+          x: r.x,
+          y: r.y,
+          z: r.z,
+          floor: r.floor,
+          kind: 'zombie_loot',
+          label: 'Sprinter Pack (Cloth, Scrap, Food & Ammo)',
+          ammoAmount: scaleLoot(9),
+          foodAmount: 1,
+          bandageAmount: 0,
+          clothAmount: scaleLoot(2),
+          scrapAmount: scaleLoot(1),
+        });
+      } else if (r.kind === 'infected_brute') {
+        const dropReviveKit = r.floor >= 2 || store.phase === 'NIGHT' || Math.random() < 0.35 ? 1 : 0;
+        spawnDrop({
+          x: r.x,
+          y: r.y,
+          z: r.z,
+          floor: r.floor,
+          kind: 'brute_stash',
+          label:
+            dropReviveKit > 0
+              ? 'Brute Stash (Scrap, Cloth, Ammo, Food & Revive Kit)'
+              : 'Brute Stash (Scrap, Cloth, Ammo, Food & Bandage)',
+          ammoAmount: scaleLoot(18),
+          foodAmount: 1,
+          bandageAmount: 1,
+          reviveKitAmount: dropReviveKit,
+          clothAmount: scaleLoot(2),
+          scrapAmount: scaleLoot(3),
+        });
+      } else if (r.kind === 'mall_raider') {
+        spawnDrop({
+          x: r.x,
+          y: r.y,
+          z: r.z,
+          floor: r.floor,
+          kind: 'raider_cache',
+          label: 'Raider Cache (Scrap, Cloth, Ammo, Food & Bandage)',
+          ammoAmount: scaleLoot(16),
+          foodAmount: 1,
+          bandageAmount: 1,
+          clothAmount: scaleLoot(1),
+          scrapAmount: scaleLoot(2),
         });
       } else if (isSurvivorEntity(r)) {
         spawnDrop({
@@ -1659,10 +2055,12 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
           z: r.z,
           floor: r.floor,
           kind: 'thief_recovery',
-          label: `${r.name}'s Stash (Ammo + Food)`,
-          ammoAmount: 14,
+          label: `${r.name}'s Stash (Ammo, Food & Materials)`,
+          ammoAmount: scaleLoot(14),
           foodAmount: 1,
           bandageAmount: 1,
+          clothAmount: scaleLoot(1),
+          scrapAmount: scaleLoot(1),
         });
       }
     } else if (fromPlayer) {
@@ -1766,7 +2164,10 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         const dx = r.x - originX;
         const dz = r.z - originZ;
         const dist = Math.hypot(dx, dz);
-        const hitRadius = def.range + (r.kind === 'rat' ? 0.65 : 0.75) + (isFP ? 0.3 : 0);
+        const hitRadius =
+          def.range +
+          (r.kind === 'rat' ? 0.65 : r.kind === 'infected_brute' ? 0.95 : 0.75) +
+          (isFP ? 0.3 : 0);
         if (dist <= hitRadius) {
           const dot = dist > 0.001 ? (dx * fwdX + dz * fwdZ) / dist : 1;
           if (dot > (isFP ? 0.3 : 0.15) || dist < 1.45) {
@@ -1900,9 +2301,9 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
 
     for (const r of roamersRef.current) {
       if (!r.alive) continue;
-      const centerY = r.y + (r.kind === 'rat' ? 0.3 : 1.0);
-      const radius = r.kind === 'rat' ? 0.55 : 0.62;
-      const halfH = r.kind === 'rat' ? 0.5 : 1.1;
+      const centerY = r.y + (r.kind === 'rat' ? 0.3 : r.kind === 'infected_brute' ? 1.25 : 1.0);
+      const radius = r.kind === 'rat' ? 0.55 : r.kind === 'infected_brute' ? 0.78 : 0.62;
+      const halfH = r.kind === 'rat' ? 0.5 : r.kind === 'infected_brute' ? 1.35 : 1.1;
       const ocX = r.x - rayOrigX;
       const ocY = centerY - rayOrigY;
       const ocZ = r.z - rayOrigZ;
@@ -2015,7 +2416,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       if (
         !other.alive ||
         other.floor !== closestSurv.floor ||
-        (other.kind !== 'zombie' && other.kind !== 'rat')
+        (!isInfectedRoamer(other) && other.kind !== 'mall_raider')
       ) {
         continue;
       }
@@ -2107,6 +2508,65 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
     );
   };
 
+  const collectSupplyDropByIndex = (dropIdx: number) => {
+    const store = useGameStore.getState();
+    const drop = dropsRef.current[dropIdx];
+    if (!drop) return;
+    dropsRef.current = dropsRef.current.filter((_, idx) => idx !== dropIdx);
+    setDrops(dropsRef.current);
+    playLootChime();
+    store.recordLoot();
+
+    const revKits = drop.reviveKitAmount ?? 0;
+    const clothAmt = drop.clothAmount ?? 0;
+    const scrapAmt = drop.scrapAmount ?? 0;
+    if (clothAmt > 0 || scrapAmt > 0) {
+      store.addMaterials(clothAmt, scrapAmt);
+    }
+    if (drop.isFullRefill) {
+      const refilled = store.refillEquippedGuns(1.0);
+      for (const b of squadRef.current) {
+        if (b.status === 'alive' && WEAPONS[b.weapon.id].kind === 'ranged') {
+          const wDef = WEAPONS[b.weapon.id];
+          b.weapon = {
+            ...b.weapon,
+            ammo: wDef.magSize,
+            reserve: Math.min(wDef.maxReserve, b.weapon.reserve + Math.ceil(wDef.maxReserve * 0.5)),
+          };
+          b.usingBackupMelee = false;
+        }
+      }
+      store.addConsumables(drop.foodAmount, drop.bandageAmount, revKits);
+      const kitStr = revKits > 0 ? `, +${revKits} Pharmacy Revive Kit` : '';
+      const matStr =
+        clothAmt > 0 || scrapAmt > 0
+          ? `${clothAmt > 0 ? `, +${clothAmt} Cloth` : ''}${scrapAmt > 0 ? `, +${scrapAmt} Scrap` : ''}`
+          : '';
+      const qmTag = store.hasActiveTeamArchetype('quartermaster') ? ' (+30% QM)' : '';
+      store.showToast(
+        refilled > 0
+          ? `Refilled +${refilled} ammo${qmTag}, +${drop.foodAmount} Food, +${drop.bandageAmount} Bandage${kitStr}${matStr}!`
+          : `Collected +${drop.foodAmount} Food, +${drop.bandageAmount} Bandage${kitStr}${matStr}!`,
+        'loot'
+      );
+    } else {
+      const addedAmmo = drop.ammoAmount > 0 ? store.addLooseAmmo(drop.ammoAmount) : false;
+      store.addConsumables(drop.foodAmount, drop.bandageAmount, revKits);
+      const parts: string[] = [];
+      if (addedAmmo) parts.push(`+${drop.ammoAmount} Ammo`);
+      if (drop.foodAmount > 0) parts.push(`+${drop.foodAmount} Food`);
+      if (drop.bandageAmount > 0) parts.push(`+${drop.bandageAmount} Bandage`);
+      if (revKits > 0) parts.push(`+${revKits} Revive Kit`);
+      if (clothAmt > 0) parts.push(`+${clothAmt} Cloth`);
+      if (scrapAmt > 0) parts.push(`+${scrapAmt} Scrap`);
+      if (parts.length === 0) {
+        store.addConsumables(1, 0);
+        parts.push('+1 Snack');
+      }
+      store.showToast(`Picked up ${parts.join(', ')}`, 'loot');
+    }
+  };
+
   // Handle [E] interact — Downed Core Ally Revive ALWAYS takes top priority!
   const performInteract = () => {
     const store = useGameStore.getState();
@@ -2173,60 +2633,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
     });
 
     if (closestDropIdx !== -1) {
-      const drop = dropsRef.current[closestDropIdx];
-      dropsRef.current = dropsRef.current.filter((_, idx) => idx !== closestDropIdx);
-      setDrops(dropsRef.current);
-      playLootChime();
-      store.recordLoot();
-
-      const revKits = drop.reviveKitAmount ?? 0;
-      const clothAmt = drop.clothAmount ?? 0;
-      const scrapAmt = drop.scrapAmount ?? 0;
-      if (clothAmt > 0 || scrapAmt > 0) {
-        store.addMaterials(clothAmt, scrapAmt);
-      }
-      if (drop.isFullRefill) {
-        const refilled = store.refillEquippedGuns(1.0);
-        for (const b of squadRef.current) {
-          if (b.status === 'alive' && WEAPONS[b.weapon.id].kind === 'ranged') {
-            const wDef = WEAPONS[b.weapon.id];
-            b.weapon = {
-              ...b.weapon,
-              ammo: wDef.magSize,
-              reserve: Math.min(wDef.maxReserve, b.weapon.reserve + Math.ceil(wDef.maxReserve * 0.5)),
-            };
-            b.usingBackupMelee = false;
-          }
-        }
-        store.addConsumables(drop.foodAmount, drop.bandageAmount, revKits);
-        const kitStr = revKits > 0 ? `, +${revKits} Pharmacy Revive Kit` : '';
-        const matStr =
-          clothAmt > 0 || scrapAmt > 0
-            ? `${clothAmt > 0 ? `, +${clothAmt} Cloth` : ''}${scrapAmt > 0 ? `, +${scrapAmt} Scrap` : ''}`
-            : '';
-        const qmTag = store.hasActiveTeamArchetype('quartermaster') ? ' (+30% QM)' : '';
-        store.showToast(
-          refilled > 0
-            ? `Refilled +${refilled} ammo${qmTag}, +${drop.foodAmount} Food, +${drop.bandageAmount} Bandage${kitStr}${matStr}!`
-            : `Collected +${drop.foodAmount} Food, +${drop.bandageAmount} Bandage${kitStr}${matStr}!`,
-          'loot'
-        );
-      } else {
-        const addedAmmo = drop.ammoAmount > 0 ? store.addLooseAmmo(drop.ammoAmount) : false;
-        store.addConsumables(drop.foodAmount, drop.bandageAmount, revKits);
-        const parts: string[] = [];
-        if (addedAmmo) parts.push(`+${drop.ammoAmount} Ammo`);
-        if (drop.foodAmount > 0) parts.push(`+${drop.foodAmount} Food`);
-        if (drop.bandageAmount > 0) parts.push(`+${drop.bandageAmount} Bandage`);
-        if (revKits > 0) parts.push(`+${revKits} Revive Kit`);
-        if (clothAmt > 0) parts.push(`+${clothAmt} Cloth`);
-        if (scrapAmt > 0) parts.push(`+${scrapAmt} Scrap`);
-        if (parts.length === 0) {
-          store.addConsumables(1, 0);
-          parts.push('+1 Snack');
-        }
-        store.showToast(`Picked up ${parts.join(', ')}`, 'loot');
-      }
+      collectSupplyDropByIndex(closestDropIdx);
       return;
     }
 
@@ -2412,6 +2819,56 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
     store.showToast('Threw Noisemaker Lure — distracting nearby threats (6s)!', 'info');
   };
 
+  // [B] Deploy crafted Floor Spike Trap 1.45m ahead on walkable mall floor (max 4 active)
+  const deploySpikeTrap = () => {
+    const store = useGameStore.getState();
+    if (
+      store.status !== 'playing' ||
+      store.playerDowned ||
+      store.isInventoryOpen ||
+      store.isSettingsOpen ||
+      store.isFullMapOpen ||
+      store.activeDebrief !== null ||
+      store.activeSurvivorDialog ||
+      store.activeAllyDialogId
+    ) {
+      return;
+    }
+    if (trapsRef.current.length >= MAX_ACTIVE_TRAPS) {
+      playEmptyClick();
+      store.showToast(`Max ${MAX_ACTIVE_TRAPS} active Floor Spike Traps already placed!`, 'warn');
+      return;
+    }
+    if (!store.consumeSpikeTrap()) {
+      playEmptyClick();
+      store.showToast('No Spike Traps — craft one in [Tab] Field Crafting (2 Scrap + 1 Cloth)!', 'warn');
+      return;
+    }
+    const fwdX = -Math.sin(camYaw.current);
+    const fwdZ = -Math.cos(camYaw.current);
+    const pFloor = getFloorFromY(playerPos.current.y);
+    const rawX = THREE.MathUtils.clamp(playerPos.current.x + fwdX * 1.45, -MALL_HALF_W + 1.5, MALL_HALF_W - 1.5);
+    const rawZ = THREE.MathUtils.clamp(playerPos.current.z + fwdZ * 1.45, -26, 26);
+    const safe = resolveCircleAABBOnFloor(rawX, rawZ, 0.55, pFloor);
+    const trapY = getWalkableFloorHeight(safe.x, safe.z, playerPos.current.y + 0.5, 1.8);
+    const nextTrap: ActiveSpikeTrap = {
+      id: trapIdSeq++,
+      x: safe.x,
+      y: trapY,
+      z: safe.z,
+      floor: getFloorFromY(trapY),
+      charges: 3,
+      cooldown: 0.25,
+    };
+    trapsRef.current = [...trapsRef.current, nextTrap];
+    setActiveTraps(trapsRef.current);
+    playTrapDeploy();
+    store.showToast(
+      `Floor Spike Trap armed (3 charges · ${trapsRef.current.length}/${MAX_ACTIVE_TRAPS} placed)`,
+      'heal'
+    );
+  };
+
   // Global keyboard, Bulletproof Pointer Lock, & mouse listeners (1st & 3rd person)
   useEffect(() => {
     const dom = gl.domElement;
@@ -2595,12 +3052,17 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       else if (e.code === 'KeyG') toggleDragDownedAlly();
       else if (e.code === 'KeyX') triggerRunnerTaunt();
       else if (e.code === 'KeyR') triggerReload();
-      else if (e.code === 'KeyF') {
+      else if (e.code === 'KeyZ') {
         if (store.consumeFood()) playLootChime();
       } else if (e.code === 'KeyQ') {
         if (store.consumeSmartHeal()) playLootChime();
       } else if (e.code === 'KeyC') {
         throwNoisemakerLure();
+      } else if (e.code === 'KeyB') {
+        deploySpikeTrap();
+      } else if (e.code === 'KeyF' || e.code === 'KeyL') {
+        const nextOn = store.toggleFlashlight();
+        playFlashlightClick(nextOn);
       } else if (e.code === 'KeyH') {
         store.toggleControlsLegend();
       } else if (e.code === 'KeyM') {
@@ -2780,14 +3242,54 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
     const dt = Math.min(rawDelta, 0.05);
     const store = useGameStore.getState();
 
-    // Rolling FPS meter strictly from actual 3D scene useFrame deltas (guards against background-tab spikes)
+    // Rolling FPS, GPU draw-call/triangle meter, and Auto-Scaling Dynamic DPR Governor (NORMAL preset)
     if (rawDelta > 0 && rawDelta < 0.5) {
       fpsFramesRef.current += 1;
       fpsAccumRef.current += rawDelta;
       if (fpsAccumRef.current >= 0.5) {
-        store.setFps(fpsFramesRef.current / fpsAccumRef.current);
+        const calls = gl.info.render.calls;
+        const tris = gl.info.render.triangles;
+        const curDpr = gl.getPixelRatio();
+        WORLD_TELEMETRY.drawCalls = calls;
+        WORLD_TELEMETRY.triangles = tris;
+        WORLD_TELEMETRY.activeDpr = curDpr;
+        store.setRenderMetrics(fpsFramesRef.current / fpsAccumRef.current, calls, tris, curDpr);
         fpsFramesRef.current = 0;
         fpsAccumRef.current = 0;
+      }
+
+      if (store.gfxMode === 'normal' && !isSoftwareGl && store.status === 'playing' && !store.isSettingsOpen) {
+        dprWindowFramesRef.current += 1;
+        dprWindowAccumRef.current += rawDelta;
+        if (dprWindowAccumRef.current >= 0.75) {
+          const avgFps = dprWindowFramesRef.current / dprWindowAccumRef.current;
+          const nativeDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 2 : 2;
+          const maxDpr = Math.min(nativeDpr, 1.35);
+          const minDpr = 1.0;
+          let nextDpr = dynamicDprRef.current;
+
+          if (avgFps < 55 && nextDpr > minDpr + 0.005) {
+            nextDpr = Math.max(minDpr, Math.round((nextDpr - 0.1) * 100) / 100);
+            dprHealthyStreakRef.current = 0;
+          } else if (avgFps >= 59 && nextDpr < maxDpr - 0.005) {
+            dprHealthyStreakRef.current += 1;
+            if (dprHealthyStreakRef.current >= 2) {
+              nextDpr = Math.min(maxDpr, Math.round((nextDpr + 0.05) * 100) / 100);
+              dprHealthyStreakRef.current = 0;
+            }
+          } else {
+            dprHealthyStreakRef.current = 0;
+          }
+
+          if (Math.abs(nextDpr - dynamicDprRef.current) > 0.005) {
+            dynamicDprRef.current = nextDpr;
+            setDpr(nextDpr);
+            WORLD_TELEMETRY.activeDpr = nextDpr;
+          }
+
+          dprWindowFramesRef.current = 0;
+          dprWindowAccumRef.current = 0;
+        }
       }
     }
 
@@ -3128,6 +3630,108 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       camera.lookAt(_camLook);
     }
 
+    // 4b. Damped Camera Hit-Shake (impact, Brute slams, damage taken)
+    if (cameraShakeRef.current > 0.002) {
+      cameraShakeRef.current = THREE.MathUtils.damp(cameraShakeRef.current, 0, 11.5, dt);
+      const s = cameraShakeRef.current;
+      const tNow = state.clock.elapsedTime;
+      camera.position.x += Math.sin(tNow * 67) * s * 0.08;
+      camera.position.y += Math.cos(tNow * 53) * s * 0.065;
+    } else {
+      cameraShakeRef.current = 0;
+    }
+
+    // 4c. [F]/[L] Tactical Flashlight (toggleable Day or Night, real-time shadows on BALANCED/NORMAL)
+    if (flashlightRef.current) {
+      const flOn = store.flashlightOn && store.status === 'playing';
+      if (flOn) {
+        camera.getWorldDirection(_tmpDir);
+        flashlightRef.current.position.set(
+          camera.position.x,
+          camera.position.y - 0.06,
+          camera.position.z
+        );
+        flashlightTarget.position.set(
+          camera.position.x + _tmpDir.x * 16,
+          camera.position.y - 0.06 + _tmpDir.y * 16,
+          camera.position.z + _tmpDir.z * 16
+        );
+        flashlightTarget.updateMatrixWorld();
+
+        let flickerMult = 1.0;
+        const hpRatioNow = store.maxHp > 0 ? store.hp / store.maxHp : 1;
+        let bruteClose = false;
+        for (let ri = 0; ri < roamersRef.current.length; ri++) {
+          const rm = roamersRef.current[ri];
+          if (
+            rm.alive &&
+            rm.kind === 'infected_brute' &&
+            Math.abs(rm.y - playerPos.current.y) < 3.2 &&
+            Math.hypot(rm.x - playerPos.current.x, rm.z - playerPos.current.z) < 7.5
+          ) {
+            bruteClose = true;
+            break;
+          }
+        }
+        if (hpRatioNow < 0.3 || bruteClose || store.activeMallEvent?.kind === 'power_outage') {
+          const ft = state.clock.elapsedTime;
+          const wave = Math.sin(ft * 29.0) * Math.sin(ft * 11.3);
+          if (wave > 0.72) {
+            flickerMult = bruteClose ? 0.32 : 0.62;
+          }
+        }
+        const baseIntensity =
+          store.activeMallEvent?.kind === 'power_outage'
+            ? 34
+            : store.phase === 'NIGHT'
+              ? 30
+              : 18;
+        flashlightRef.current.intensity = baseIntensity * flickerMult;
+
+        // Soft translucent volumetric flashlight cone (gated off in POTATO or software WebGL)
+        if (flashlightConeRef.current) {
+          const showCone = store.gfxMode !== 'potato' && !isSoftwareGl && !store.playerDowned;
+          flashlightConeRef.current.visible = showCone;
+          if (showCone) {
+            if (store.cameraMode === 'third') {
+              flashlightConeRef.current.position.set(
+                playerPos.current.x + _tmpDir.x * 0.5,
+                playerPos.current.y + 1.44 + _tmpDir.y * 0.5,
+                playerPos.current.z + _tmpDir.z * 0.5
+              );
+            } else {
+              flashlightConeRef.current.position.set(
+                camera.position.x + _tmpDir.x * 0.72,
+                camera.position.y - 0.18 + _tmpDir.y * 0.72,
+                camera.position.z + _tmpDir.z * 0.72
+              );
+            }
+            flashlightConeRef.current.lookAt(flashlightTarget.position);
+            const isNorm = store.gfxMode === 'normal';
+            const baseConeOp =
+              store.activeMallEvent?.kind === 'power_outage'
+                ? isNorm
+                  ? 0.22
+                  : 0.16
+                : store.phase === 'NIGHT'
+                  ? isNorm
+                    ? 0.155
+                    : 0.115
+                  : isNorm
+                    ? 0.068
+                    : 0.048;
+            const fpScale = store.cameraMode === 'first' ? 0.76 : 1.0;
+            flashlightConeMat.opacity = baseConeOp * fpScale * flickerMult;
+          }
+        }
+      } else {
+        flashlightRef.current.intensity = 0;
+        if (flashlightConeRef.current) {
+          flashlightConeRef.current.visible = false;
+        }
+      }
+    }
+
     // 5. Player 3D coordinates & active-floor bitmask for 60 FPS floor culling
     const px = playerPos.current.x;
     const py = playerPos.current.y;
@@ -3205,6 +3809,54 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       if (luresExpired) {
         luresRef.current = luresRef.current.filter((l) => l.life > 0);
         setActiveLures([...luresRef.current]);
+      }
+    }
+
+    // 5.6 Active [B] Craftable Floor Spike Traps (45 DMG + 2.5s slow, 3 charges each)
+    if (trapsRef.current.length > 0) {
+      let trapsChanged = false;
+      for (let ti = 0; ti < trapsRef.current.length; ti++) {
+        const trap = trapsRef.current[ti];
+        if (trap.charges <= 0) continue;
+        if (trap.cooldown > 0) {
+          trap.cooldown = Math.max(0, trap.cooldown - dt);
+          continue;
+        }
+        let snapped = false;
+        for (let ri = 0; ri < roamersRef.current.length; ri++) {
+          const r = roamersRef.current[ri];
+          if (!r.alive || !isHostileRoamer(r) || r.floor !== trap.floor) continue;
+          if (Math.hypot(r.x - trap.x, r.z - trap.z) <= SPIKE_TRAP_RADIUS) {
+            r.slowTimer = SPIKE_TRAP_SLOW_DURATION;
+            damageRoamer(r, SPIKE_TRAP_DAMAGE, 8, 0.4, true);
+            snapped = true;
+            break;
+          }
+        }
+        if (!snapped) {
+          for (let gi = 0; gi < guardiansRef.current.length; gi++) {
+            const g = guardiansRef.current[gi];
+            if (!g.alive || g.store.floor !== trap.floor) continue;
+            if (Math.hypot(g.x - trap.x, g.z - trap.z) <= SPIKE_TRAP_RADIUS + 0.3) {
+              damageGuardian(g, SPIKE_TRAP_DAMAGE, 8, 0.4, true);
+              snapped = true;
+              break;
+            }
+          }
+        }
+        if (snapped) {
+          trap.charges -= 1;
+          trap.cooldown = 1.05;
+          const dP = Math.hypot(trap.x - px, trap.z - pz) + Math.abs(trap.y - py) * 1.5;
+          playTrapSnap(THREE.MathUtils.clamp(1 - dP / 34, 0.15, 1));
+          if (trap.charges <= 0) {
+            trapsChanged = true;
+          }
+        }
+      }
+      if (trapsChanged) {
+        trapsRef.current = trapsRef.current.filter((t) => t.charges > 0);
+        setActiveTraps([...trapsRef.current]);
       }
     }
 
@@ -3352,9 +4004,13 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
           g.aoeCooldown = 4.2;
           g.attackCooldown = 1.1;
           playAoeSlamImpact();
+          const slamDist = Math.hypot(px - g.x, pz - g.z);
+          if (Math.abs(py - gFloorY) < 3.5 && slamDist <= 14) {
+            triggerCameraShake(THREE.MathUtils.clamp(1 - slamDist / 14, 0.2, 0.85));
+          }
           if (
             Math.abs(py - gFloorY) < 1.2 &&
-            Math.hypot(px - g.x, pz - g.z) <= g.aoeRadius + 0.35
+            slamDist <= g.aoeRadius + 0.35
           ) {
             store.damagePlayer(
               g.store.guardianDamage,
@@ -3362,6 +4018,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
               computeDamageDirection(g.x, g.z)
             );
             playPlayerHurt();
+            triggerCameraShake(0.9);
           }
           for (const b of squadRef.current) {
             if (
@@ -3420,6 +4077,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
                   computeDamageDirection(g.x, g.z)
                 );
                 playPlayerHurt();
+                triggerCameraShake(0.65);
               }
             }
           }
@@ -3448,35 +4106,117 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       }
     }
 
-    // 7. Roaming Mall Entities Across All 3 Floors (Culled When Floor Inactive)
+    // 6b. Smooth Walk-Over Auto-Collection for Enemy Resource Drops (within 1.35m on same floor)
+    if (!store.playerDowned && dropsRef.current.length > 0) {
+      for (let di = 0; di < dropsRef.current.length; di++) {
+        const dr = dropsRef.current[di];
+        if (Math.abs(dr.y - py) < 2.2 && Math.hypot(dr.x - px, dr.z - pz) < 1.35) {
+          collectSupplyDropByIndex(di);
+          break;
+        }
+      }
+    }
+
+    // 7. Difficulty-Calibrated Per-Floor Spawn Director & Roaming Mall Entities
+    const diff = DIFFICULTIES[store.difficulty];
     const isNight = store.phase === 'NIGHT';
+    const isPowerOutage = store.activeMallEvent?.kind === 'power_outage';
+    const isExtractionWave = store.extractionActive && playerFloor === 1;
+    const spawnInterval = isExtractionWave
+      ? diff.extractionSpawnInterval
+      : isNight
+        ? diff.nightSpawnInterval
+        : diff.daySpawnInterval;
     roamerSpawnAccum.current += dt;
-    if (roamerSpawnAccum.current > 8.5) {
+    if (roamerSpawnAccum.current >= spawnInterval) {
       roamerSpawnAccum.current = 0;
       const alive = roamersRef.current.filter((r) => r.alive);
-      const targetRats = isNight ? 10 : 7;
-      const targetZombies = isNight ? 13 : 8;
-      const targetSurvivors = 8;
-      const pickSpawnFloor = (): FloorNumber => {
-        const roll = Math.random();
-        if (roll < 0.45) return playerFloor;
-        const all: FloorNumber[] = [1, 2, 3];
-        return all[Math.floor(Math.random() * all.length)];
-      };
-      if (alive.filter((r) => r.kind === 'rat').length < targetRats) {
-        alive.push(spawnRoamer('rat', pickSpawnFloor()));
+      const dayBonus = store.difficulty === 'scavenger' ? 0 : Math.min(2, Math.floor((store.day - 1) / 3));
+
+      let activeRats = 0;
+      let activeZombies = 0;
+      let activeFerals = 0;
+      let activeRaiders = 0;
+      let activeBrutes = 0;
+      let totalSurvivors = 0;
+
+      for (let i = 0; i < alive.length; i++) {
+        const r = alive[i];
+        if (isSurvivorEntity(r)) totalSurvivors++;
+        if (r.floor !== playerFloor) continue;
+        if (r.kind === 'rat') activeRats++;
+        else if (r.kind === 'zombie') activeZombies++;
+        else if (r.kind === 'feral_runner') activeFerals++;
+        else if (r.kind === 'mall_raider') activeRaiders++;
+        else if (r.kind === 'infected_brute') activeBrutes++;
       }
-      if (alive.filter((r) => r.kind === 'zombie').length < targetZombies) {
-        alive.push(spawnRoamer('zombie', pickSpawnFloor()));
+
+      const activeCaps = isNight ? diff.nightCaps : diff.dayCaps;
+      const exfilAddZ = isExtractionWave ? (store.difficulty === 'scavenger' ? 1 : 2) : 0;
+      const exfilAddF = isExtractionWave ? 1 : 0;
+
+      const targetRats = activeCaps.rat;
+      const targetZombies = activeCaps.zombie + dayBonus + exfilAddZ;
+      const targetFerals = activeCaps.feral_runner + exfilAddF;
+      const targetRaiders = activeCaps.mall_raider;
+      const targetBrutes =
+        activeCaps.infected_brute + (playerFloor === 3 && store.difficulty !== 'scavenger' ? 1 : 0);
+
+      const deficits: RoamerKind[] = [];
+      if (activeRats < targetRats) deficits.push('rat');
+      if (activeZombies < targetZombies) deficits.push('zombie');
+      if (activeFerals < targetFerals) deficits.push('feral_runner');
+      if (activeRaiders < targetRaiders) deficits.push('mall_raider');
+      if (activeBrutes < targetBrutes) deficits.push('infected_brute');
+
+      const maxActiveSpawnsPerTick =
+        isExtractionWave || isNight ? diff.maxSpawnsPerTickNight : diff.maxSpawnsPerTickDay;
+      const avoidPlayer: [number, number] = [px, pz];
+      let spawnedThisTick = 0;
+
+      while (deficits.length > 0 && spawnedThisTick < maxActiveSpawnsPerTick) {
+        const pickIdx = Math.floor(Math.random() * deficits.length);
+        const chosenKind = deficits.splice(pickIdx, 1)[0];
+        const spawned = spawnRoamer(chosenKind, playerFloor, avoidPlayer, store.difficulty);
+        if (isExtractionWave) {
+          spawned.threat = 40;
+          spawned.wanderTargetX = px;
+          spawned.wanderTargetZ = pz;
+        }
+        alive.push(spawned);
+        spawnedThisTick++;
       }
-      if (alive.filter((r) => isSurvivorEntity(r)).length < targetSurvivors) {
+
+      // Gently top up inactive floors capped by difficulty preset
+      const otherFloors = ([1, 2, 3] as FloorNumber[]).filter((f) => f !== playerFloor);
+      const bgFloor = otherFloors[Math.floor(Math.random() * otherFloors.length)];
+      let bgHostiles = 0;
+      for (let i = 0; i < alive.length; i++) {
+        if (alive[i].floor === bgFloor && isHostileRoamer(alive[i])) bgHostiles++;
+      }
+      if (bgHostiles < diff.bgFloorCap) {
+        const bgPool: RoamerKind[] =
+          store.difficulty === 'scavenger'
+            ? ['rat', 'zombie', 'zombie', 'feral_runner']
+            : ['rat', 'zombie', 'zombie', 'feral_runner', 'mall_raider', 'infected_brute'];
+        alive.push(
+          spawnRoamer(bgPool[Math.floor(Math.random() * bgPool.length)], bgFloor, undefined, store.difficulty)
+        );
+      }
+
+      if (totalSurvivors < 9) {
+        const allFloors: FloorNumber[] = [1, 2, 3];
+        const sFloor = Math.random() < 0.45 ? playerFloor : allFloors[Math.floor(Math.random() * 3)];
         alive.push(
           spawnRoamer(
             Math.random() < 0.52 ? 'survivor_helpful' : 'survivor_thief',
-            pickSpawnFloor()
+            sFloor,
+            sFloor === playerFloor ? avoidPlayer : undefined,
+            store.difficulty
           )
         );
       }
+
       roamersRef.current = alive;
     }
 
@@ -3605,6 +4345,11 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       if (r.giftCooldown > 0) r.giftCooldown = Math.max(0, r.giftCooldown - dt);
       if (r.fleeTimer > 0) r.fleeTimer = Math.max(0, r.fleeTimer - dt);
       if (r.hesitationTimer > 0) r.hesitationTimer = Math.max(0, r.hesitationTimer - dt);
+      if (r.slowTimer > 0) r.slowTimer = Math.max(0, r.slowTimer - dt);
+
+      const moveMod = diff.enemySpeedMult * (r.slowTimer > 0 ? 0.48 : 1.0);
+      const dmgMod = diff.enemyDamageMult;
+      const outageAggroBoost = isPowerOutage ? 3.5 : 0;
 
       r.y = FLOOR_Y[r.floor];
       const floorColliders = COLLIDERS_BY_FLOOR[r.floor];
@@ -3612,9 +4357,9 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       const distToPlayer = sameFloorAsPlayer ? Math.hypot(px - r.x, pz - r.z) : 999;
       const playerInAtrium = sameFloorAsPlayer && Math.abs(pz) < ATRIUM_HALF_Z + 0.8;
 
-      // Check for active Noisemaker Lure on roamer's floor (pulls Rats & Zombies away from squad)
+      // Check for active Noisemaker Lure on roamer's floor (pulls all infected away from squad)
       let roamerLure: ActiveLure | null = null;
-      if (r.kind === 'rat' || r.kind === 'zombie') {
+      if (isInfectedRoamer(r)) {
         let bestLureD = LURE_DISTRACT_RADIUS;
         for (let li = 0; li < luresRef.current.length; li++) {
           const l = luresRef.current[li];
@@ -3632,46 +4377,60 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         const chasePlayer =
           !roamerLure &&
           sameFloorAsPlayer &&
-          ((isNight && distToPlayer < 8 && playerInAtrium) || r.threat > 15);
+          (distToPlayer < (isNight ? 14 : 9.5) + outageAggroBoost || r.threat > 12);
         if (chasePlayer) aggroCount++;
 
         let tx = r.wanderTargetX;
         let tz = r.wanderTargetZ;
-        let speed = isNight ? 3.5 : 2.7;
+        let speed = (isNight ? 3.7 : 2.9) * moveMod;
 
         if (roamerLure) {
           tx = roamerLure.x;
           tz = roamerLure.z;
-          speed = 3.9;
+          speed = 4.1 * moveMod;
         } else if (chasePlayer) {
           tx = px;
           tz = pz;
-          speed = 3.8;
-          if (distToPlayer < 1.1 && r.attackCooldown <= 0) {
-            r.attackCooldown = 1.4;
-            store.damagePlayer(4, 'Mall Rat', computeDamageDirection(r.x, r.z));
+          speed = 4.0 * moveMod;
+          if (distToPlayer < 1.15 && r.attackCooldown <= 0) {
+            r.attackCooldown = 1.35;
+            store.damagePlayer(Math.max(2, Math.round(4 * dmgMod)), 'Mall Rat', computeDamageDirection(r.x, r.z));
             playPlayerHurt();
+            triggerCameraShake(0.28);
           }
         } else if (r.wanderTimer <= 0 || Math.hypot(tx - r.x, tz - r.z) < 1.2) {
-          const [wx, wz] = pickPatrolWalkwayPoint(r.floor, r.x, r.z, 10);
+          const [wx, wz] = pickPatrolWalkwayPoint(r.floor, r.x, r.z, 11);
           r.wanderTargetX = wx;
           r.wanderTargetZ = wz;
-          r.wanderTimer = 3.0 + Math.random() * 2.5;
+          r.wanderTimer = 2.8 + Math.random() * 2.4;
         }
 
         stepRoamerAlongWaypoints(r, tx, tz, speed, 0.3, floorColliders);
+        if (!roamerLure && r.attackCooldown <= 0) {
+          for (const b of squadRef.current) {
+            if (
+              b.status === 'alive' &&
+              Math.abs(b.y - r.y) < 3.5 &&
+              Math.hypot(b.x - r.x, b.z - r.z) < 1.2
+            ) {
+              r.attackCooldown = 1.4;
+              damageSquadBot(b, Math.max(2, Math.round(4 * dmgMod)), 'Mall Rat');
+              break;
+            }
+          }
+        }
         r.threat = Math.max(0, r.threat - dt * 10);
       } else if (r.kind === 'zombie') {
-        const detectRange = isNight ? 18 : 11;
-        if (!roamerLure && sameFloorAsPlayer && distToPlayer < detectRange && playerInAtrium) {
-          r.threat = Math.min(120, r.threat + dt * 22);
+        const detectRange = (isNight ? 20 : 13.5) + outageAggroBoost;
+        if (!roamerLure && sameFloorAsPlayer && distToPlayer < detectRange) {
+          r.threat = Math.min(120, r.threat + dt * (playerInAtrium ? 24 : 16));
         } else {
           r.threat = Math.max(0, r.threat - dt * 10);
         }
 
-        const chasing = !roamerLure && sameFloorAsPlayer && r.threat > 12;
+        const chasing = !roamerLure && sameFloorAsPlayer && r.threat > 10;
         if (chasing) aggroCount++;
-        const speed = roamerLure ? 2.65 : chasing ? (isNight ? 2.75 : 2.2) : 1.45;
+        const speed = (roamerLure ? 2.75 : chasing ? (isNight ? 2.85 : 2.3) : 1.5) * moveMod;
 
         let tx = r.wanderTargetX;
         let tz = r.wanderTargetZ;
@@ -3687,7 +4446,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
             const [wx, wz] = pickPatrolWalkwayPoint(r.floor, r.x, r.z, 12);
             r.wanderTargetX = wx;
             r.wanderTargetZ = wz;
-            r.wanderTimer = 4.0 + Math.random() * 3;
+            r.wanderTimer = 3.8 + Math.random() * 2.8;
           }
         }
 
@@ -3695,19 +4454,19 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
           r.isMoving = false;
           r.rotY = Math.atan2(-(px - r.x), -(pz - r.z));
           if (r.attackCooldown <= 0) {
-            r.attackCooldown = 1.5;
+            r.attackCooldown = 1.45;
             store.damagePlayer(
-              isNight ? 12 : 9,
+              Math.max(4, Math.round((isNight ? 12 : 9) * dmgMod)),
               'Roaming Zombie',
               computeDamageDirection(r.x, r.z)
             );
             playPlayerHurt();
+            triggerCameraShake(0.45);
           }
         } else {
           stepRoamerAlongWaypoints(r, tx, tz, speed, 0.52, floorColliders);
         }
 
-        // Zombie can also attack nearby same-floor squadmates & recruits (unless distracted by lure)
         if (!roamerLure && r.attackCooldown <= 0) {
           for (const b of squadRef.current) {
             if (
@@ -3716,7 +4475,235 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
               Math.hypot(b.x - r.x, b.z - r.z) < 1.5
             ) {
               r.attackCooldown = 1.6;
-              damageSquadBot(b, isNight ? 12 : 8, 'Roaming Zombie');
+              damageSquadBot(b, Math.max(4, Math.round((isNight ? 12 : 8) * dmgMod)), 'Roaming Zombie');
+              break;
+            }
+          }
+        }
+      } else if (r.kind === 'feral_runner') {
+        const detectRange = (isNight ? 23 : 16) + outageAggroBoost;
+        if (!roamerLure && sameFloorAsPlayer && distToPlayer < detectRange) {
+          r.threat = Math.min(140, r.threat + dt * 32);
+        } else {
+          r.threat = Math.max(0, r.threat - dt * 9);
+        }
+
+        const chasing = !roamerLure && sameFloorAsPlayer && r.threat > 8;
+        if (chasing) aggroCount++;
+        r.isSprinting = (chasing || !!roamerLure) && r.slowTimer <= 0;
+        const speed = (roamerLure ? 4.4 : chasing ? (isNight ? 5.1 : 4.55) : 2.35) * moveMod;
+
+        let tx = r.wanderTargetX;
+        let tz = r.wanderTargetZ;
+        if (roamerLure) {
+          tx = roamerLure.x;
+          tz = roamerLure.z;
+        } else if (chasing) {
+          tx = px;
+          tz = pz;
+        } else {
+          r.wanderTimer -= dt;
+          if (r.wanderTimer <= 0 || Math.hypot(tx - r.x, tz - r.z) < 1.3) {
+            const [wx, wz] = pickPatrolWalkwayPoint(r.floor, r.x, r.z, 15);
+            r.wanderTargetX = wx;
+            r.wanderTargetZ = wz;
+            r.wanderTimer = 3.0 + Math.random() * 2.2;
+          }
+        }
+
+        if (chasing && distToPlayer < 1.5) {
+          r.isMoving = false;
+          r.rotY = Math.atan2(-(px - r.x), -(pz - r.z));
+          if (r.attackCooldown <= 0) {
+            r.attackCooldown = 1.05;
+            r.attackAnim = 1.0;
+            store.damagePlayer(
+              Math.max(5, Math.round((isNight ? 13 : 10) * dmgMod)),
+              'Feral Sprinter',
+              computeDamageDirection(r.x, r.z)
+            );
+            playPlayerHurt();
+            triggerCameraShake(0.5);
+          }
+        } else {
+          stepRoamerAlongWaypoints(r, tx, tz, speed, 0.46, floorColliders);
+        }
+
+        if (!roamerLure && r.attackCooldown <= 0) {
+          for (const b of squadRef.current) {
+            if (
+              b.status === 'alive' &&
+              Math.abs(b.y - r.y) < 3.5 &&
+              Math.hypot(b.x - r.x, b.z - r.z) < 1.5
+            ) {
+              r.attackCooldown = 1.15;
+              r.attackAnim = 1.0;
+              damageSquadBot(b, Math.max(5, Math.round((isNight ? 12 : 9) * dmgMod)), 'Feral Sprinter');
+              break;
+            }
+          }
+        }
+      } else if (r.kind === 'infected_brute') {
+        const detectRange = (isNight ? 21 : 14.5) + outageAggroBoost;
+        if (!roamerLure && sameFloorAsPlayer && distToPlayer < detectRange) {
+          r.threat = Math.min(150, r.threat + dt * 24);
+        } else {
+          r.threat = Math.max(0, r.threat - dt * 8);
+        }
+
+        const chasing = !roamerLure && sameFloorAsPlayer && r.threat > 10;
+        if (chasing) aggroCount++;
+        r.isSprinting = false;
+        const speed = (roamerLure ? 2.4 : chasing ? (isNight ? 2.85 : 2.35) : 1.3) * moveMod;
+
+        let tx = r.wanderTargetX;
+        let tz = r.wanderTargetZ;
+        if (roamerLure) {
+          tx = roamerLure.x;
+          tz = roamerLure.z;
+        } else if (chasing) {
+          tx = px;
+          tz = pz;
+        } else {
+          r.wanderTimer -= dt;
+          if (r.wanderTimer <= 0 || Math.hypot(tx - r.x, tz - r.z) < 1.5) {
+            const [wx, wz] = pickPatrolWalkwayPoint(r.floor, r.x, r.z, 13);
+            r.wanderTargetX = wx;
+            r.wanderTargetZ = wz;
+            r.wanderTimer = 4.2 + Math.random() * 2.5;
+          }
+        }
+
+        if (chasing && distToPlayer < 1.95) {
+          r.isMoving = false;
+          r.rotY = Math.atan2(-(px - r.x), -(pz - r.z));
+          if (r.attackCooldown <= 0) {
+            r.attackCooldown = 1.75;
+            r.attackAnim = 1.0;
+            store.damagePlayer(
+              Math.max(8, Math.round((isNight ? 22 : 17) * dmgMod)),
+              'Atrium Brute',
+              computeDamageDirection(r.x, r.z)
+            );
+            playPlayerHurt();
+            triggerCameraShake(0.8);
+          }
+        } else {
+          stepRoamerAlongWaypoints(r, tx, tz, speed, 0.64, floorColliders);
+        }
+
+        if (!roamerLure && r.attackCooldown <= 0) {
+          for (const b of squadRef.current) {
+            if (
+              b.status === 'alive' &&
+              Math.abs(b.y - r.y) < 3.5 &&
+              Math.hypot(b.x - r.x, b.z - r.z) < 1.9
+            ) {
+              r.attackCooldown = 1.85;
+              r.attackAnim = 1.0;
+              damageSquadBot(b, Math.max(7, Math.round((isNight ? 20 : 15) * dmgMod)), 'Atrium Brute');
+              break;
+            }
+          }
+        }
+      } else if (r.kind === 'mall_raider') {
+        const detectRange = (isNight ? 22 : 16.5) + outageAggroBoost;
+        if (sameFloorAsPlayer && distToPlayer < detectRange) {
+          r.threat = Math.min(130, r.threat + dt * 28);
+        } else {
+          r.threat = Math.max(0, r.threat - dt * 9);
+        }
+
+        const engaging = sameFloorAsPlayer && (r.threat > 10 || distToPlayer < 12.5);
+        if (engaging) {
+          aggroCount++;
+          const dx = px - r.x;
+          const dz = pz - r.z;
+          const d = Math.max(0.01, Math.hypot(dx, dz));
+
+          if (r.hostileWeapon === 'pistol_9mm') {
+            if (d > 11.0) {
+              stepRoamerAlongWaypoints(r, px, pz, 3.7 * moveMod, 0.5, floorColliders);
+              r.isSprinting = false;
+            } else if (d < 4.2) {
+              stepRoamerAlongWaypoints(r, px, pz, 2.4 * moveMod, 0.5, floorColliders, true, px, pz);
+              r.isSprinting = false;
+            } else {
+              r.isMoving = false;
+              r.isSprinting = false;
+            }
+            r.rotY = Math.atan2(-dx, -dz);
+
+            if (d <= 16.5 && r.attackCooldown <= 0) {
+              const dy = py + 1.25 - (r.y + 1.35);
+              const d3 = Math.max(0.01, Math.hypot(dx, dy, dz));
+              const blocked = raycastStaticColliders(
+                r.x,
+                r.y + 1.35,
+                r.z,
+                dx / d3,
+                dy / d3,
+                dz / d3,
+                d3 - 0.5
+              );
+              if (blocked === null) {
+                r.attackCooldown = 1.55;
+                r.muzzleFlashTimer = 0.09;
+                playGunshot('pistol_9mm');
+                pushTracer([r.x, r.y + 1.35, r.z], [px, py + 1.25, pz], '#F87171');
+                store.damagePlayer(
+                  Math.max(4, Math.round(8 * dmgMod)),
+                  'Mall Raider (9mm)',
+                  computeDamageDirection(r.x, r.z)
+                );
+                playPlayerHurt();
+                triggerCameraShake(0.36);
+              }
+            }
+          } else {
+            if (d > 1.7) {
+              stepRoamerAlongWaypoints(r, px, pz, 4.4 * moveMod, 0.5, floorColliders);
+              r.isSprinting = r.slowTimer <= 0;
+            } else {
+              r.isMoving = false;
+              r.isSprinting = false;
+              r.rotY = Math.atan2(-dx, -dz);
+              if (r.attackCooldown <= 0) {
+                r.attackCooldown = 1.25;
+                r.attackAnim = 1.0;
+                playMeleeSwing('Light');
+                store.damagePlayer(
+                  Math.max(5, Math.round(10 * dmgMod)),
+                  'Mall Raider (Crowbar)',
+                  computeDamageDirection(r.x, r.z)
+                );
+                playPlayerHurt();
+                triggerCameraShake(0.45);
+              }
+            }
+          }
+        } else {
+          r.isSprinting = false;
+          r.wanderTimer -= dt;
+          if (r.wanderTimer <= 0 || Math.hypot(r.wanderTargetX - r.x, r.wanderTargetZ - r.z) < 1.4) {
+            const [wx, wz] = pickPatrolWalkwayPoint(r.floor, r.x, r.z, 14);
+            r.wanderTargetX = wx;
+            r.wanderTargetZ = wz;
+            r.wanderTimer = 3.5 + Math.random() * 2.5;
+          }
+          stepRoamerAlongWaypoints(r, r.wanderTargetX, r.wanderTargetZ, 2.25 * moveMod, 0.5, floorColliders);
+        }
+
+        if (r.attackCooldown <= 0) {
+          for (const b of squadRef.current) {
+            if (
+              b.status === 'alive' &&
+              Math.abs(b.y - r.y) < 3.5 &&
+              Math.hypot(b.x - r.x, b.z - r.z) < 1.75
+            ) {
+              r.attackCooldown = 1.4;
+              r.attackAnim = 1.0;
+              damageSquadBot(b, Math.max(4, Math.round(9 * dmgMod)), 'Mall Raider');
               break;
             }
           }
@@ -4617,6 +5604,9 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
               collected.bandageAmount,
               collected.reviveKitAmount ?? 0
             );
+            if ((collected.clothAmount ?? 0) > 0 || (collected.scrapAmount ?? 0) > 0) {
+              store.addMaterials(collected.clothAmount ?? 0, collected.scrapAmount ?? 0);
+            }
             if (collected.ammoAmount > 0) store.addLooseAmmo(collected.ammoAmount);
             if (collected.isFullRefill) store.refillEquippedGuns(0.6);
             playLootChime();
@@ -4754,11 +5744,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         for (let ri = 0; ri < roamersRef.current.length; ri++) {
           const r = roamersRef.current[ri];
           if (!r.alive || Math.abs(r.y - b.y) >= 3.5) continue;
-          const isHostile =
-            r.kind === 'zombie' ||
-            r.kind === 'rat' ||
-            (isSurvivorEntity(r) && r.disposition === 'hostile');
-          if (!isHostile) continue;
+          if (!isHostileRoamer(r)) continue;
           const dFromBot = Math.hypot(r.x - b.x, r.z - b.z);
           if (dFromBot >= detectRadius) continue;
           const dFromAnchor = Math.hypot(r.x - anchorX, r.z - anchorZ);
@@ -4808,12 +5794,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
           for (let ri = 0; ri < roamersRef.current.length; ri++) {
             const r = roamersRef.current[ri];
             if (r.id === b.cachedTargetRoamerId) {
-              const stillHostile =
-                r.alive &&
-                Math.abs(r.y - b.y) < 3.5 &&
-                (r.kind === 'zombie' ||
-                  r.kind === 'rat' ||
-                  (isSurvivorEntity(r) && r.disposition === 'hostile'));
+              const stillHostile = r.alive && Math.abs(r.y - b.y) < 3.5 && isHostileRoamer(r);
               if (stillHostile && Math.hypot(r.x - b.x, r.z - b.z) < detectRadius + 2.5) {
                 targetRoamer = r;
               } else {
@@ -4831,7 +5812,12 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         const ex = targetGuardian ? targetGuardian.x : targetRoamer!.x;
         const ey = targetGuardian
           ? targetGuardian.store.floorY + 1.15 * targetGuardian.store.guardianScale
-          : targetRoamer!.y + (targetRoamer!.kind === 'rat' ? 0.3 : 1.15);
+          : targetRoamer!.y +
+            (targetRoamer!.kind === 'rat'
+              ? 0.3
+              : targetRoamer!.kind === 'infected_brute'
+                ? 1.4
+                : 1.15);
         const ez = targetGuardian ? targetGuardian.z : targetRoamer!.z;
         const distToEnemy = Math.hypot(ex - b.x, ez - b.z);
 
@@ -5187,17 +6173,20 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
     }
     for (let i = 0; i < roamersRef.current.length; i++) {
       const r = roamersRef.current[i];
-      if (!r.alive) continue;
-      const isHostile =
-        r.kind === 'zombie' ||
-        r.kind === 'rat' ||
-        (isSurvivorEntity(r) && r.disposition === 'hostile');
-      if (!isHostile) continue;
+      if (!r.alive || !isHostileRoamer(r)) continue;
       const alerted = r.threat > 0.15;
       if (alerted) {
         WORLD_TELEMETRY.floorAlerts[r.floor] = true;
       }
-      const kind = r.kind === 'zombie' ? 'zombie' : r.kind === 'rat' ? 'rat' : 'hostile';
+      const kind =
+        r.kind === 'infected_brute'
+          ? 'brute'
+          : r.kind === 'zombie' || r.kind === 'feral_runner'
+            ? 'zombie'
+            : r.kind === 'rat'
+              ? 'rat'
+              : 'hostile';
+      const tier = r.kind === 'infected_brute' ? 2 : 1;
       let td = WORLD_TELEMETRY.threats[threatCount];
       if (!td) {
         td = {
@@ -5206,7 +6195,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
           floor: r.floor,
           kind,
           alerted,
-          tier: 1,
+          tier,
         };
         WORLD_TELEMETRY.threats.push(td);
       } else {
@@ -5215,7 +6204,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         td.floor = r.floor;
         td.kind = kind;
         td.alerted = alerted;
-        td.tier = 1;
+        td.tier = tier;
       }
       threatCount++;
     }
@@ -5319,10 +6308,10 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
           for (let i = 0; i < roamersRef.current.length; i++) {
             const r = roamersRef.current[i];
             if (!r.alive || r.floor !== 1) continue;
-            if (r.kind === 'zombie' || r.kind === 'rat' || (isSurvivorEntity(r) && r.disposition === 'hostile')) {
+            if (isHostileRoamer(r)) {
               const dEx = Math.hypot(r.x, r.z);
-              if (dEx < 38) {
-                r.threat = Math.max(r.threat, 0.9);
+              if (dEx < 44) {
+                r.threat = Math.max(r.threat, 45);
                 r.wanderTargetX = px;
                 r.wanderTargetZ = pz;
                 r.wanderTimer = 3.5;
@@ -5526,10 +6515,194 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       const timeEvt = store.tickTime(syncDt);
       if (timeEvt.enteredNight) {
         playNightfallSiren();
+        if (!store.flashlightOn) {
+          store.setFlashlightOn(true);
+          playFlashlightClick(true);
+        }
+        if (store.day < 7 && nightEventTriggeredDayRef.current !== store.day) {
+          nightEventDelayRef.current = 14 + Math.random() * 7;
+        }
         store.setSquadCallout(
-          'Nightfall! Emergency lights active — clear any Bed Store (F1/F2/F3) to rest until dawn.'
+          'Nightfall! Flashlight engaged [F] — clear any Bed Store (F1/F2/F3) to rest until dawn.'
         );
       }
+
+      // Dynamic Night Event Director (1 spooky event per night on Nights 1–6)
+      if (store.phase === 'NIGHT' && store.day < 7 && activeEventTimerRef.current <= 0) {
+        if (nightEventDelayRef.current > 0 && nightEventTriggeredDayRef.current !== store.day) {
+          nightEventDelayRef.current -= syncDt;
+          if (nightEventDelayRef.current <= 0) {
+            nightEventTriggeredDayRef.current = store.day;
+            const roll = Math.random();
+            if (roll < 0.36) {
+              // 1) Mall Power Outage (22s blackout + red emergency flicker)
+              playPowerOutage(false);
+              if (!store.flashlightOn) {
+                store.setFlashlightOn(true);
+                playFlashlightClick(true);
+              }
+              activeEventTimerRef.current = 22;
+              activeEventMetaRef.current = {
+                id: Date.now(),
+                kind: 'power_outage',
+                title: 'MALL POWER OUTAGE',
+                detail: 'Backup grid offline · Flashlight [F] recommended',
+                remaining: 22,
+                duration: 22,
+              };
+              store.setActiveMallEvent({ ...activeEventMetaRef.current });
+              store.showToast('MALL POWER OUTAGE — Emergency grid offline for 22s!', 'warn');
+            } else if (roll < 0.72) {
+              // 2) Supply Flare Drop (45s emerald beacon + radar ping + guarded high-value cache)
+              const [fx, fz] = pickSafeSpawnPointOnFloor(playerFloor, px, pz, 14);
+              const fy = FLOOR_Y[playerFloor];
+              playFlareIgnite();
+              spawnDrop({
+                x: fx,
+                y: fy,
+                z: fz,
+                floor: playerFloor,
+                kind: 'brute_stash',
+                label: 'Supply Flare Cache (Full Ammo, 2 Food, Bandage, 3 Scrap & 2 Cloth)',
+                ammoAmount: 24,
+                foodAmount: 2,
+                bandageAmount: 1,
+                clothAmount: 2,
+                scrapAmount: 3,
+                isFullRefill: true,
+              });
+              // Guard the flare with 2 infected
+              const guardA = spawnRoamer('zombie', playerFloor, [px, pz], store.difficulty);
+              guardA.x = fx + 1.8;
+              guardA.z = fz + 1.2;
+              const guardB = spawnRoamer('feral_runner', playerFloor, [px, pz], store.difficulty);
+              guardB.x = fx - 1.8;
+              guardB.z = fz - 1.2;
+              roamersRef.current = [...roamersRef.current, guardA, guardB];
+
+              activeFlareRef.current = { x: fx, y: fy, z: fz, floor: playerFloor, remaining: 45 };
+              setActiveFlare({ ...activeFlareRef.current });
+              WORLD_TELEMETRY.activeFlare = { x: fx, z: fz, floor: playerFloor, remaining: 45 };
+              activeEventTimerRef.current = 45;
+              activeEventMetaRef.current = {
+                id: Date.now(),
+                kind: 'supply_flare',
+                title: `SUPPLY FLARE · FLOOR ${playerFloor}`,
+                detail: 'Emerald beacon pinged on Radar · High-value crate guarded nearby',
+                remaining: 45,
+                duration: 45,
+                flarePos: [fx, fy, fz],
+                flareFloor: playerFloor,
+              };
+              store.setActiveMallEvent({ ...activeEventMetaRef.current });
+              store.showToast(`SUPPLY FLARE ON FLOOR ${playerFloor} — Check your Tactical Radar!`, 'heal');
+            } else {
+              // 3) Security Lockdown Surge (20s distant klaxon + focused pack moving in)
+              playLockdownAlarm();
+              const packCount =
+                store.difficulty === 'scavenger' ? 2 : store.difficulty === 'nightmare' ? 4 : 3;
+              const added: RoamerEntity[] = [];
+              for (let pi = 0; pi < packCount; pi++) {
+                const k: RoamerKind = pi % 2 === 0 ? 'feral_runner' : 'zombie';
+                const sp = spawnRoamer(k, playerFloor, [px, pz], store.difficulty);
+                sp.threat = 55;
+                sp.wanderTargetX = px;
+                sp.wanderTargetZ = pz;
+                added.push(sp);
+              }
+              roamersRef.current = [...roamersRef.current, ...added];
+              activeEventTimerRef.current = 20;
+              activeEventMetaRef.current = {
+                id: Date.now(),
+                kind: 'lockdown_surge',
+                title: 'SECURITY LOCKDOWN SURGE',
+                detail: 'Alarm drew infected toward your floor · Hold chokepoints or deploy [B] Traps',
+                remaining: 20,
+                duration: 20,
+              };
+              store.setActiveMallEvent({ ...activeEventMetaRef.current });
+              store.showToast('SECURITY ALARM — Infected pack surging onto your floor!', 'warn');
+            }
+          }
+        }
+      } else if (activeEventTimerRef.current > 0 && activeEventMetaRef.current) {
+        activeEventTimerRef.current = Math.max(0, activeEventTimerRef.current - syncDt);
+        if (activeFlareRef.current) {
+          activeFlareRef.current.remaining = activeEventTimerRef.current;
+          WORLD_TELEMETRY.activeFlare = {
+            x: activeFlareRef.current.x,
+            z: activeFlareRef.current.z,
+            floor: activeFlareRef.current.floor,
+            remaining: activeEventTimerRef.current,
+          };
+        }
+        if (activeEventTimerRef.current <= 0) {
+          const finishedKind = activeEventMetaRef.current.kind;
+          activeEventMetaRef.current = null;
+          store.setActiveMallEvent(null);
+          if (finishedKind === 'power_outage') {
+            playPowerOutage(true);
+            store.showToast('Backup generators restored — Mall emergency power online.', 'info');
+          } else if (finishedKind === 'supply_flare') {
+            activeFlareRef.current = null;
+            setActiveFlare(null);
+            WORLD_TELEMETRY.activeFlare = null;
+          }
+        } else {
+          store.setActiveMallEvent({
+            ...activeEventMetaRef.current,
+            remaining: activeEventTimerRef.current,
+          });
+        }
+      }
+
+      // Spatial Creature Vocals (proximity-attenuated zombie groans, rat squeaks, sprinter shrieks, brute roars)
+      vocalTimerRef.current -= syncDt;
+      if (vocalTimerRef.current <= 0) {
+        vocalTimerRef.current = 2.6 + Math.random() * 2.4;
+        let closestHostile: RoamerEntity | null = null;
+        let closestDist = 24;
+        for (let i = 0; i < roamersRef.current.length; i++) {
+          const rm = roamersRef.current[i];
+          if (!rm.alive || !isHostileRoamer(rm) || rm.floor !== playerFloor) continue;
+          if (isSurvivorEntity(rm)) continue;
+          const d = Math.hypot(rm.x - px, rm.z - pz);
+          if (d < closestDist && (closestHostile === null || Math.random() < 0.45)) {
+            closestDist = d;
+            closestHostile = rm;
+          }
+        }
+        if (closestHostile) {
+          const atten = THREE.MathUtils.clamp(1 - closestDist / 24, 0.08, 0.95);
+          playCreatureVocal(
+            closestHostile.kind as 'rat' | 'zombie' | 'feral_runner' | 'infected_brute' | 'mall_raider',
+            atten
+          );
+        }
+      }
+
+      // Occasional Eerie Abandoned-Mall PA Static Chimes
+      paChimeTimerRef.current -= syncDt;
+      if (paChimeTimerRef.current <= 0) {
+        paChimeTimerRef.current = 32 + Math.random() * 26;
+        playMallPaChime();
+      }
+
+      // Low-HP Cardiac Heartbeat Pulse (<38% HP or Downed)
+      const hpRatioHeart = store.maxHp > 0 ? store.hp / store.maxHp : 1;
+      if (store.playerDowned || hpRatioHeart <= 0.38) {
+        heartbeatTimerRef.current -= syncDt;
+        if (heartbeatTimerRef.current <= 0) {
+          const severity = store.playerDowned
+            ? 1.0
+            : THREE.MathUtils.clamp((0.38 - hpRatioHeart) / 0.38, 0.2, 1.0);
+          playHeartbeat(severity);
+          heartbeatTimerRef.current = THREE.MathUtils.lerp(1.05, 0.54, severity);
+        }
+      } else {
+        heartbeatTimerRef.current = 0.25;
+      }
+
       store.decayNoise(syncDt);
 
       // Update active floor, zone name & contextual callouts
@@ -5769,7 +6942,28 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       store.setActiveAggroCount(aggroCount);
       store.setTauntCooldown(tauntCooldownRef.current);
       store.syncSquadMembersHud(buildSquadHudSnapshot());
-      forceVisualTick((v) => (v + 1) % 100000);
+
+      // Only trigger a React scene re-render on discrete structural entity events
+      // (spawn/death, downed/revived, weapon swap, disposition/loot change) — ZERO 8 Hz re-render spam!
+      let structSig = `${squadRef.current.length}|${roamersRef.current.length}|`;
+      for (let i = 0; i < squadRef.current.length; i++) {
+        const b = squadRef.current[i];
+        structSig += `${b.id}:${b.status}:${b.weapon.id}:${b.usingBackupMelee ? 1 : 0},`;
+      }
+      let aliveGuardians = 0;
+      for (let i = 0; i < guardiansRef.current.length; i++) {
+        if (guardiansRef.current[i].alive) aliveGuardians++;
+      }
+      structSig += `|g${aliveGuardians}|`;
+      for (let i = 0; i < roamersRef.current.length; i++) {
+        const r = roamersRef.current[i];
+        if (!r.alive) continue;
+        structSig += `${r.id}:${r.disposition}:${r.hostileWeapon ?? ''}:${r.stolenItem ? 1 : 0},`;
+      }
+      if (structSig !== lastEntityStructSigRef.current) {
+        lastEntityStructSigRef.current = structSig;
+        forceVisualTick((v) => (v + 1) % 100000);
+      }
     }
   });
 
@@ -5783,13 +6977,14 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         activeFloor={currentFloor}
       />
 
-      {/* Pooled Muzzle-Flash Light (active only in NORMAL mode, 0 intensity otherwise) */}
+      {/* Pooled Muzzle-Flash Light (active only in NORMAL mode, never casts shadows) */}
       <pointLight
         ref={muzzleLightRef}
         color="#FDE68A"
         intensity={0}
         distance={11}
         decay={2}
+        castShadow={false}
       />
 
       {/* Runner [X] Taunt Expanding Floor Shockwave Ring */}
@@ -5803,17 +6998,18 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         <meshBasicMaterial color="#22D3EE" transparent opacity={0.75} side={THREE.DoubleSide} />
       </mesh>
 
-      {/* Player Third-Person R6 Rig */}
+      {/* Player Third-Person Faceted Tactical Rig */}
       <group ref={playerGroupRef} position={[0, 0, 0]} visible={cameraMode === 'third'}>
         <PlayerMesh
           weaponId={activeWeaponId}
           animRef={playerAnimRef}
           enableWeaponSpotLight={enableDynamicLights && cameraMode === 'third' && !playerDowned}
           useSoftShadow={useSoftShadow}
+          castShadow={enableRealShadows && cameraMode === 'third'}
         />
       </group>
 
-      {/* Stylized Blocky First-Person Viewmodel (hidden while Downed) */}
+      {/* Stylized First-Person Viewmodel (hidden while Downed) */}
       <FirstPersonViewmodel
         weaponId={activeWeaponId}
         animRef={playerAnimRef}
@@ -5821,7 +7017,7 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
         enableWeaponSpotLight={enableDynamicLights}
       />
 
-      {/* 3 Core Autonomous Squadmates + Unlimited Recruited Atrium Survivors */}
+      {/* 3 Core Autonomous Squadmates + Unlimited Recruited Atrium Survivors (Ref-driven, 1-draw Far LOD) */}
       {squadRef.current.map(
         (b) =>
           b.status !== 'dead' && (
@@ -5834,38 +7030,25 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
               rotation={[0, b.rotY, 0]}
             >
               <SquadmateMesh
+                live={b}
+                bleedoutDuration={BLEEDOUT_DURATION_SECONDS}
                 isCore={b.isCore}
                 archetypeId={b.archetypeId}
                 accentColor={b.accentColor}
                 weaponId={b.weapon.id}
                 usingBackupMelee={b.usingBackupMelee}
                 status={b.status}
-                hpRatio={b.hp / b.maxHp}
-                bleedoutRatio={b.bleedoutTime / BLEEDOUT_DURATION_SECONDS}
-                isMoving={b.isMoving}
-                isBeingDragged={b.isBeingDragged || b.draggedByBotId !== null}
-                attackAnim={b.attackAnim}
-                muzzleFlash={b.muzzleFlashTimer > 0}
-                hitFlash={b.hitFlashTimer > 0}
-                medicHealingAura={b.medicAuraActive}
                 useSoftShadow={useSoftShadow}
+                enableShadows={enableRealShadows}
+                shoulderLightOn={b.isCore && isDarkPhase && b.status === 'alive'}
               />
             </group>
           )
       )}
 
-      {/* 30 Store Guardians Across Floors 1–3 (Marksman tags culled on off-floors in POTATO/BALANCED) */}
+      {/* 30 Store Guardians Across Floors 1–3 (Off-floor sleeping culled on ALL presets, 1-draw Far LOD) */}
       {guardiansRef.current.map((g) => {
         if (!g.alive) return null;
-        if (gfxMode !== 'normal' && g.store.floor !== currentFloor && g.sleeping) return null;
-        const rdx = g.x - playerPos.current.x;
-        const rdz = g.z - playerPos.current.z;
-        const sameElevForTag =
-          gfxMode === 'normal'
-            ? Math.abs(g.store.floorY - playerPos.current.y) < 3.8
-            : g.store.floor === currentFloor;
-        const nearForRecon =
-          hasMarksman && sameElevForTag && rdx * rdx + rdz * rdz <= marksmanTagDistSq;
         return (
           <group
             key={g.store.id}
@@ -5876,31 +7059,26 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
             rotation={[0, g.rotY, 0]}
           >
             <EnemyMesh
+              live={g}
+              floor={g.store.floor}
+              floorY={g.store.floorY}
               scale={g.store.guardianScale}
               tier={g.store.guardianTier}
               accentColor={g.store.accentColor}
-              hpRatio={g.hp / g.maxHp}
-              isMoving={g.isMoving}
-              hitFlash={g.hitFlashTimer > 0}
-              attackProgress={g.attackAnim}
-              aoeProgress={g.aoeTimer > 0 ? Math.min(1, g.aoeTimer / AOE_TELEGRAPH_DURATION) : 0}
-              aoeRadius={g.aoeRadius}
-              showMarksmanTag={nearForRecon}
+              aoeDuration={AOE_TELEGRAPH_DURATION}
+              hasMarksman={hasMarksman}
+              marksmanTagDistSq={marksmanTagDistSq}
               guardianName={g.store.name}
-              hp={g.hp}
-              maxHp={g.maxHp}
-              threat={g.threat}
-              sleeping={g.sleeping}
               useSoftShadow={useSoftShadow}
+              enableShadows={enableRealShadows}
             />
           </group>
         );
       })}
 
-      {/* Roaming Mall Entities Across All 3 Floors (culled off-floor in POTATO & BALANCED) */}
+      {/* Roaming Mall Entities Across All 3 Floors (Indoor off-floor slab culling + 1-draw Far LOD) */}
       {roamersRef.current.map((r) => {
         if (!r.alive) return null;
-        if (gfxMode !== 'normal' && r.floor !== currentFloor) return null;
         return (
           <group
             key={r.id}
@@ -5911,18 +7089,14 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
             rotation={[0, r.rotY, 0]}
           >
             <RoamerMesh
+              live={r}
               kind={r.kind}
               disposition={isSurvivorEntity(r) ? r.disposition : undefined}
               hostileWeapon={r.hostileWeapon}
-              isMoving={r.isMoving}
-              isSprinting={r.isSprinting}
-              isWaving={r.isWaving}
-              hitFlash={r.hitFlashTimer > 0}
-              hpRatio={r.hp / r.maxHp}
               hasStolenLoot={!!r.stolenItem}
-              muzzleFlash={r.muzzleFlashTimer > 0}
-              attackAnim={r.attackAnim}
               useSoftShadow={useSoftShadow}
+              enableShadows={enableRealShadows}
+              cullOffFloorMode={gfxMode === 'normal' ? 'indoor_only' : 'all'}
             />
           </group>
         );
@@ -5932,6 +7106,36 @@ export function MallWorld({ isSoftwareGl }: MallWorldProps) {
       {drops.map((d) => (
         <SupplyDropVisual key={d.id} drop={d} />
       ))}
+
+      {/* [F]/[L] Tactical Flashlight Beam (ONLY shadow-casting SpotLight) + Volumetric Cone */}
+      <primitive object={flashlightTarget} />
+      <spotLight
+        ref={flashlightRef}
+        target={flashlightTarget}
+        color="#FFF5E1"
+        intensity={flashlightOn ? 24 : 0}
+        distance={36}
+        angle={0.56}
+        penumbra={0.58}
+        decay={1.35}
+        castShadow={enableRealShadows && flashlightOn}
+      />
+      <mesh
+        ref={flashlightConeRef}
+        visible={false}
+        geometry={FLASHLIGHT_CONE_GEO}
+        material={flashlightConeMat}
+        frustumCulled={false}
+        renderOrder={6}
+      />
+
+      {/* Active [B] Craftable Floor Spike Traps */}
+      {activeTraps.map((trap) => (
+        <SpikeTrapVisual key={trap.id} trap={trap} />
+      ))}
+
+      {/* Active Dynamic Supply Flare Beacon */}
+      {activeFlare && <SupplyFlareVisual flare={activeFlare} />}
 
       {/* Active [C] Noisemaker Distraction Lures */}
       {activeLures.map((l) => (

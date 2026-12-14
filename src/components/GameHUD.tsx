@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   AlertOctagon,
+  AlertTriangle,
   Backpack,
   Bandage,
   BellRing,
@@ -10,6 +11,7 @@ import {
   Crosshair,
   Eye,
   Flame,
+  Flashlight,
   HeartPulse,
   Keyboard,
   Megaphone,
@@ -19,11 +21,15 @@ import {
   Radio,
   Settings,
   Shield,
+  ShieldAlert,
   ShieldPlus,
   Skull,
+  Sparkles,
   Sun,
   Users,
   Utensils,
+  Volume1,
+  Zap,
 } from 'lucide-react';
 import {
   ARCHETYPES,
@@ -41,7 +47,7 @@ import {
   type TimeScale,
 } from '../store/useGameStore';
 import { getWeaponShortName, WEAPONS } from '../data/weapons';
-import { playLootChime } from '../audio/sfx';
+import { playFlashlightClick, playLootChime } from '../audio/sfx';
 import {
   WORLD_TELEMETRY,
   type OffscreenAllyMarker,
@@ -54,6 +60,40 @@ function formatMMSS(totalSeconds: number): string {
   const mins = Math.floor(clamped / 60);
   const secs = clamped % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function HotbarWeaponSilhouette({ kind }: { kind: 'melee' | 'ranged' }) {
+  if (kind === 'melee') {
+    return (
+      <svg
+        viewBox="0 0 28 28"
+        fill="none"
+        className="w-5 h-5 text-slate-300/75 shrink-0"
+        aria-hidden="true"
+      >
+        <path
+          d="M6 22L20 8c1.3-1.3 3.2-1.3 4.2-.3.6.6.8 1.5.5 2.4"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+        />
+        <path d="M5 23l3-1" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      viewBox="0 0 28 28"
+      fill="none"
+      className="w-5 h-5 text-slate-300/75 shrink-0"
+      aria-hidden="true"
+    >
+      <path
+        d="M4 13h18l2 2h-6l-2 4h-3l1-4H9l-2 5H4.5l1.5-5H4v-2Z"
+        fill="currentColor"
+      />
+    </svg>
+  );
 }
 
 function renderAiStateIcon(aiState: string, status: string): { icon: ReactNode; label: string } {
@@ -250,8 +290,13 @@ export function GameHUD() {
   const setTimeScale = useGameStore((s) => s.setTimeScale);
 
   const aiMode = useGameStore((s) => s.aiMode);
+  const gfxMode = useGameStore((s) => s.gfxMode);
   const showFps = useGameStore((s) => s.showFps);
+  const showSandboxTools = useGameStore((s) => s.showSandboxTools);
   const fps = useGameStore((s) => s.fps);
+  const drawCalls = useGameStore((s) => s.drawCalls);
+  const triangles = useGameStore((s) => s.triangles);
+  const activeDpr = useGameStore((s) => s.activeDpr);
   const openSettings = useGameStore((s) => s.openSettings);
   const isSettingsOpen = useGameStore((s) => s.isSettingsOpen);
   const isFullMapOpen = useGameStore((s) => s.isFullMapOpen);
@@ -279,7 +324,11 @@ export function GameHUD() {
   const bandageCount = useGameStore((s) => s.bandageCount);
   const medkitCount = useGameStore((s) => s.medkitCount);
   const noisemakerCount = useGameStore((s) => s.noisemakerCount);
+  const spikeTrapCount = useGameStore((s) => s.spikeTrapCount);
   const reviveKitCount = useGameStore((s) => s.reviveKitCount);
+  const flashlightOn = useGameStore((s) => s.flashlightOn);
+  const toggleFlashlight = useGameStore((s) => s.toggleFlashlight);
+  const activeMallEvent = useGameStore((s) => s.activeMallEvent);
   const consumeFood = useGameStore((s) => s.consumeFood);
   const consumeSmartHeal = useGameStore((s) => s.consumeSmartHeal);
   const isReloading = useGameStore((s) => s.isReloading);
@@ -346,10 +395,15 @@ export function GameHUD() {
   const flashRemainingMs = Math.max(0, damageFlashUntil - now);
   const flashAlpha = Math.min(1, flashRemainingMs / 320);
 
-  const hpPct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
+  const hpRatio = maxHp > 0 ? hp / maxHp : 1;
+  const hpPct = Math.max(0, Math.min(100, hpRatio * 100));
   const staminaPct = Math.max(0, Math.min(100, stamina));
   const hungerPct = Math.max(0, Math.min(100, hunger));
   const isCriticalHp = hp <= maxHp * 0.3;
+  const showLowHpVignette = !modalOpen && (playerDowned || hpRatio <= 0.38);
+  const lowHpIntensity = playerDowned
+    ? 0.72
+    : Math.min(0.64, Math.max(0.16, ((0.38 - hpRatio) / 0.38) * 0.64));
   const isAlerted = activeAggroCount > 0 || noiseLevel > 45;
 
   const timeScales: TimeScale[] = [1, 5, 10];
@@ -362,8 +416,42 @@ export function GameHUD() {
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 select-none">
+      {/* Subtle Atmospheric Dark Screen Vignette (BALANCED & NORMAL, compositor-only, zero blur) */}
+      {gfxMode !== 'potato' && (
+        <div
+          className="fixed inset-0 pointer-events-none transition-opacity duration-500"
+          style={{
+            background:
+              activeMallEvent?.kind === 'power_outage'
+                ? 'radial-gradient(ellipse at center, transparent 42%, rgba(2, 4, 8, 0.42) 78%, rgba(1, 2, 5, 0.72) 100%)'
+                : phase === 'NIGHT'
+                  ? 'radial-gradient(ellipse at center, transparent 48%, rgba(3, 5, 10, 0.28) 80%, rgba(2, 3, 7, 0.56) 100%)'
+                  : 'radial-gradient(ellipse at center, transparent 54%, rgba(5, 8, 14, 0.18) 84%, rgba(3, 5, 10, 0.4) 100%)',
+          }}
+        />
+      )}
+
+      {/* Subtle Horror Film Grain Overlay (NORMAL preset only, compositor-only, zero blur) */}
+      {gfxMode === 'normal' && (
+        <div className="fixed inset-0 pointer-events-none horror-film-grain opacity-[0.045]" />
+      )}
+
       {/* Camera-Projected 2D Overlays (Off-Screen Core Allies & Active-Floor Escalator Distance Tags) */}
       <WorldProjectedOverlay hidden={modalOpen} />
+
+      {/* Persistent Low-HP Crimson Edge Vignette (compositor-only, zero blur) */}
+      {showLowHpVignette && (
+        <div
+          className={`fixed inset-0 pointer-events-none transition-opacity duration-300 ${
+            playerDowned || hpRatio <= 0.24 ? 'animate-pulse' : ''
+          }`}
+          style={{
+            background: `radial-gradient(ellipse at center, transparent 50%, rgba(185, 28, 28, ${(
+              lowHpIntensity * 0.42
+            ).toFixed(3)}) 82%, rgba(127, 29, 29, ${lowHpIntensity.toFixed(3)}) 100%)`,
+          }}
+        />
+      )}
 
       {/* Directional Crimson Screen-Edge Vignette Flash (replaces red hit text banner) */}
       {flashAlpha > 0.01 && (
@@ -374,13 +462,13 @@ export function GameHUD() {
       )}
 
       {/* TOP-CENTER: Sleek Floating Tactical Pill (zero blur) */}
-      <div className="absolute top-3.5 left-1/2 -translate-x-1/2 flex items-center gap-2.5 px-3.5 py-1.5 rounded-full tactical-hud shadow-[0_8px_24px_rgba(0,0,0,0.45)] pointer-events-auto max-w-[92vw]">
+      <div className="absolute top-3.5 left-1/2 -translate-x-1/2 flex items-center gap-3 px-4 py-1.5 rounded-full bg-[#0E1116]/90 border border-white/14 shadow-[0_10px_28px_rgba(0,0,0,0.52)] pointer-events-auto max-w-[92vw]">
         {/* Day & Phase Timer */}
         <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
           <span className="font-display font-extrabold text-[15px] uppercase tracking-wider text-white leading-none">
             DAY {day}/{MAX_DAYS}
           </span>
-          <span className="text-white/20" aria-hidden="true">
+          <span className="text-white/15" aria-hidden="true">
             |
           </span>
           <span
@@ -397,7 +485,7 @@ export function GameHUD() {
         </div>
 
         {/* Speed Multiplier [1x | 5x | 10x] */}
-        <div className="flex items-center gap-0.5 bg-[#090B0F] p-0.5 rounded-full border border-white/10 shrink-0">
+        <div className="flex items-center gap-0.5 bg-[#080A0E] p-0.5 rounded-full border border-white/10 shrink-0">
           {timeScales.map((scale) => (
             <button
               key={scale}
@@ -405,7 +493,7 @@ export function GameHUD() {
               onClick={() => setTimeScale(scale)}
               className={`px-2 py-0.5 text-[10.5px] font-mono-num font-bold rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 timeScale === scale
-                  ? 'bg-amber-500 text-slate-950'
+                  ? 'bg-gradient-to-b from-[#FBBF24] to-[#D97706] text-slate-950'
                   : 'text-slate-400 hover:text-white'
               }`}
               title={`Simulation speed ${scale}x`}
@@ -414,8 +502,6 @@ export function GameHUD() {
             </button>
           ))}
         </div>
-
-        <div className="h-3.5 w-px bg-white/12 shrink-0" />
 
         {/* Floor & Zone Readout */}
         <div className="flex items-center gap-1.5 min-w-0 shrink-0">
@@ -429,54 +515,87 @@ export function GameHUD() {
           </span>
         </div>
 
-        {/* Optional Tiny Tabular FPS Readout */}
-        {showFps && (
+        {/* Optional Tabular FPS + Dev Tools GPU Draw Calls & Triangles Readout */}
+        {(showFps || showSandboxTools) && (
           <>
-            <div className="h-3.5 w-px bg-white/12 shrink-0" />
+            <span className="text-white/20 text-xs" aria-hidden="true">
+              ·
+            </span>
             <span
-              className={`font-mono-num text-[11px] font-bold whitespace-nowrap shrink-0 ${
+              className={`font-mono-num text-[11.5px] font-bold whitespace-nowrap shrink-0 ${
                 fps >= 55 ? 'text-emerald-400' : fps >= 35 ? 'text-amber-400' : 'text-red-400'
               }`}
               title="Live 3D Frame Rate"
             >
               {fps} FPS
             </span>
+            {showSandboxTools && (
+              <>
+                <span className="text-white/20 text-xs" aria-hidden="true">
+                  ·
+                </span>
+                <span
+                  className="font-mono-num text-[11px] font-semibold text-cyan-300 whitespace-nowrap shrink-0"
+                  title="WebGL Draw Calls per Frame (renderer.info.render.calls)"
+                >
+                  {drawCalls} DC
+                </span>
+                <span className="text-white/20 text-xs" aria-hidden="true">
+                  ·
+                </span>
+                <span
+                  className="font-mono-num text-[11px] font-semibold text-slate-300 whitespace-nowrap shrink-0"
+                  title="WebGL Triangles Rendered per Frame (renderer.info.render.triangles)"
+                >
+                  {(triangles / 1000).toFixed(1)}k TRI
+                </span>
+                <span className="text-white/20 text-xs" aria-hidden="true">
+                  ·
+                </span>
+                <span
+                  className="font-mono-num text-[11px] font-semibold text-amber-300 whitespace-nowrap shrink-0"
+                  title="Active Device Pixel Ratio (Auto-scales 1.0–1.35x on NORMAL)"
+                >
+                  {activeDpr.toFixed(2)}x DPR
+                </span>
+              </>
+            )}
           </>
         )}
-
-        <div className="h-3.5 w-px bg-white/12 shrink-0" />
 
         {/* Settings / Pause Menu Trigger [P] */}
         <button
           type="button"
           onClick={openSettings}
-          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/5 hover:bg-amber-500/20 border border-white/10 hover:border-amber-400/45 text-slate-200 hover:text-amber-300 transition-colors cursor-pointer shrink-0"
+          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/[0.06] hover:bg-amber-500/20 border border-white/14 hover:border-amber-400/50 text-slate-200 hover:text-amber-300 transition-colors cursor-pointer shrink-0"
           title="Pause, Settings & Dev Tools (P or ~)"
           aria-label="Open Pause and Settings Menu"
         >
           <Settings className="w-3.5 h-3.5" />
-          <span className="font-mono-num text-[10px] font-bold">P</span>
+          <span className="font-mono-num text-[10.5px] font-bold">P</span>
         </button>
       </div>
 
-      {/* TOP-LEFT: Compact Frameless Core Quad Strips (no heavy outer box) */}
-      <div className="absolute top-4 left-4 w-56 flex flex-col gap-1.5 pointer-events-auto">
-        <div className="flex items-center justify-between px-1">
-          <span className="inline-flex items-center gap-1.5 font-display font-bold text-[11px] uppercase tracking-[0.14em] text-slate-200 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
-            <Radio className="w-3 h-3 text-amber-400" />
+      {/* TOP-LEFT: Clean Stacked Core Quad Cards (zero blur) */}
+      <div className="absolute top-3.5 left-4 w-[248px] flex flex-col gap-2 pointer-events-auto">
+        <div className="flex items-center justify-between px-0.5">
+          <span className="inline-flex items-center gap-1.5 font-display font-extrabold text-xs uppercase tracking-[0.14em] text-slate-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
+            <Radio className="w-3.5 h-3.5 text-amber-400" />
             Core Quad
           </span>
           <span
-            className={`font-mono-num text-[9.5px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#0E1116]/85 border border-white/10 ${
-              aiMode === 'smart' ? 'text-emerald-400' : 'text-amber-400'
+            className={`font-mono-num text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-[#0E1116]/90 border ${
+              aiMode === 'smart'
+                ? 'border-amber-400/50 text-amber-300'
+                : 'border-white/16 text-slate-300'
             }`}
           >
             {aiMode} AI
           </span>
         </div>
 
-        {/* 3 Core Member Fade Strips with 3px role-colored left accent border */}
-        <div className="flex flex-col gap-1">
+        {/* 3 Clean Stacked Core Member Cards */}
+        <div className="flex flex-col gap-1.5">
           {coreMembers.map((member) => {
             const isDown = member.status === 'downed';
             const isDead = member.status === 'dead';
@@ -486,28 +605,34 @@ export function GameHUD() {
               : member.status === 'alive'
                 ? Math.max(0, Math.min(100, (member.hp / member.maxHp) * 100))
                 : 0;
+            const barColor = isDown
+              ? '#EF4444'
+              : member.hp <= member.maxHp * 0.35
+                ? '#EF4444'
+                : '#10B981';
 
             return (
               <div
                 key={member.id}
-                className={`px-2.5 py-1.5 rounded-r-md transition-opacity ${
+                className={`px-3 py-2 rounded-lg border transition-opacity shadow-[0_4px_14px_rgba(0,0,0,0.35)] ${
                   isDown
-                    ? 'tactical-quad-fade-downed'
+                    ? 'bg-[#2B0C10]/92 border-red-500/70'
                     : isDead
-                      ? 'tactical-quad-fade opacity-50'
-                      : 'tactical-quad-fade'
+                      ? 'bg-[#0E1116]/72 border-white/10 opacity-50'
+                      : 'bg-[#0E1116]/88 border-white/12'
                 }`}
-                style={{
-                  borderLeft: `3px solid ${isDown ? '#EF4444' : isDead ? '#475569' : member.accentColor}`,
-                }}
               >
-                <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="font-display font-bold text-[13px] uppercase tracking-wide text-white truncate leading-none">
+                    <span
+                      className="w-2 h-2 rounded-[2px] shrink-0"
+                      style={{ backgroundColor: isDown ? '#EF4444' : member.accentColor }}
+                    />
+                    <span className="font-display font-extrabold text-sm uppercase tracking-wider text-white truncate leading-none">
                       {member.name}
                     </span>
                     <span
-                      className={`font-mono-num text-[9.5px] font-bold px-1 rounded leading-tight shrink-0 ${
+                      className={`font-mono-num text-[9.5px] font-bold px-1.5 py-0.5 rounded leading-none shrink-0 ${
                         isDown
                           ? 'bg-red-500 text-white'
                           : member.floor !== currentFloor
@@ -522,15 +647,16 @@ export function GameHUD() {
 
                   <div className="flex items-center gap-1.5 shrink-0">
                     {isDown ? (
-                      <span className="font-mono-num text-[10px] font-bold text-red-300">
+                      <span className="font-mono-num text-[11px] font-bold text-red-300">
                         {Math.ceil(member.bleedoutTime)}s
                       </span>
                     ) : member.status === 'alive' ? (
-                      <span className="font-mono-num text-[10px] text-slate-300">
+                      <span className="font-mono-num text-[11px] font-semibold text-slate-200">
                         {Math.ceil(member.hp)}
+                        <span className="text-slate-400 font-normal"> / {member.maxHp}</span>
                       </span>
                     ) : (
-                      <span className="font-mono-num text-[9.5px] font-bold text-slate-500">
+                      <span className="font-mono-num text-[10px] font-bold text-slate-500">
                         OUT
                       </span>
                     )}
@@ -543,27 +669,23 @@ export function GameHUD() {
                   </div>
                 </div>
 
-                {/* Thin HP / Bleedout Track */}
-                <div className="w-full h-1 bg-black/55 rounded-full mt-1 overflow-hidden">
+                {/* Crisp Slim HP / Bleedout Track */}
+                <div className="w-full h-1.5 bg-black/60 rounded-full mt-1.5 overflow-hidden">
                   <div
-                    className="h-full transition-all duration-100"
+                    className="h-full rounded-full transition-all duration-100"
                     style={{
-                      backgroundColor: isDown
-                        ? '#EF4444'
-                        : member.hp <= member.maxHp * 0.35
-                          ? '#EF4444'
-                          : member.accentColor,
+                      backgroundColor: barColor,
                       width: `${barPct}%`,
                     }}
                   />
                 </div>
 
-                <div className="flex items-center justify-between text-[9.5px] font-mono-num text-slate-400 mt-0.5">
+                <div className="flex items-center justify-between text-[10.5px] text-slate-300/85 mt-1">
                   <span className="truncate">
                     {member.usingBackupMelee ? 'Crowbar (Dry)' : getWeaponShortName(member.weapon)}
                   </span>
                   {isDown && (
-                    <span className="text-amber-300 font-semibold">
+                    <span className="font-mono-num text-[10px] text-amber-300 font-semibold">
                       {member.isBeingDragged ? 'Dragging [G]' : '[G] Drag · [E] Rev'}
                     </span>
                   )}
@@ -578,16 +700,14 @@ export function GameHUD() {
           <button
             type="button"
             onClick={toggleRecruitsDrawer}
-            className="w-full flex items-center justify-between px-2.5 py-1 rounded-md tactical-hud hover:border-white/25 text-[11px] font-medium text-slate-200 cursor-pointer transition-colors"
+            className="w-full flex items-center justify-between px-3 py-1.5 rounded-lg bg-[#0E1116]/88 border border-white/12 hover:border-white/25 text-xs font-medium text-slate-200 cursor-pointer transition-colors"
           >
-            <span className="inline-flex items-center gap-1.5">
-              <Users className="w-3 h-3 text-amber-400" />
-              <span className="font-display font-bold uppercase tracking-wider text-[11.5px]">
-                Recruits
+            <span className="inline-flex items-center gap-2">
+              <Users className="w-3.5 h-3.5 text-slate-300" />
+              <span className="font-display font-bold uppercase tracking-wider text-xs">
+                Recruits:
               </span>
-              <span className="font-mono-num font-bold text-amber-300">
-                {recruitMembers.length}
-              </span>
+              <span className="font-mono-num font-bold text-white">{recruitMembers.length}</span>
             </span>
             {showRecruitsDrawer ? (
               <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
@@ -597,7 +717,7 @@ export function GameHUD() {
           </button>
 
           {showRecruitsDrawer && (
-            <div className="mt-1 p-1.5 rounded-md tactical-hud max-h-40 overflow-y-auto flex flex-col gap-1">
+            <div className="mt-1 p-1.5 rounded-lg bg-[#0E1116]/92 border border-white/12 max-h-40 overflow-y-auto flex flex-col gap-1">
               {recruitMembers.length === 0 ? (
                 <div className="px-2 py-1.5 text-[10.5px] text-slate-400 text-center">
                   Gift Friendly Survivors [T] to recruit.
@@ -650,9 +770,11 @@ export function GameHUD() {
         </div>
 
         {/* Subtle 1-Line Radio Comms */}
-        <p className="px-1 text-[10.5px] text-slate-200/90 leading-snug line-clamp-2 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-          “{squadCallout}”
-        </p>
+        {squadCallout && (
+          <p className="px-0.5 text-[10.5px] text-slate-200/90 leading-snug line-clamp-2 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
+            “{squadCallout}”
+          </p>
+        )}
       </div>
 
       {/* TOP-RIGHT: Compact 2D Floor Minimap ([M] Toggle) */}
@@ -694,34 +816,75 @@ export function GameHUD() {
         </div>
       )}
 
-      {/* Pointer Lock Hint */}
-      {!isPointerLocked && !modalOpen && !toast && !playerDowned && !extractionActive && (
-        <div className="absolute top-14 left-1/2 -translate-x-1/2 pointer-events-none">
-          <div className="px-3 py-1 rounded-full tactical-hud text-[10.5px] font-mono-num text-slate-300 whitespace-nowrap">
-            Click viewport to lock aim (or Right-Drag) · [T] Ally Gear / Survivors · [P] Pause
+      {/* DYNAMIC NIGHT EVENT BANNER (Power Outage, Supply Flare, Lockdown Surge — zero blur) */}
+      {activeMallEvent && !extractionActive && !modalOpen && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 pointer-events-none flex flex-col items-center">
+          <div
+            className={`px-3.5 py-1.5 rounded-lg border shadow-[0_8px_22px_rgba(0,0,0,0.55)] flex items-center gap-2.5 max-w-[90vw] ${
+              activeMallEvent.kind === 'power_outage'
+                ? 'bg-[#210A0E]/92 border-red-500/65 text-red-100'
+                : activeMallEvent.kind === 'supply_flare'
+                  ? 'bg-[#07211A]/92 border-emerald-400/65 text-emerald-100'
+                  : 'bg-[#241308]/92 border-amber-500/65 text-amber-100'
+            }`}
+          >
+            {activeMallEvent.kind === 'power_outage' ? (
+              <Zap className="w-3.5 h-3.5 text-red-400 aggro-pulse-anim shrink-0" />
+            ) : activeMallEvent.kind === 'supply_flare' ? (
+              <Sparkles className="w-3.5 h-3.5 text-emerald-400 aggro-pulse-anim shrink-0" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 aggro-pulse-anim shrink-0" />
+            )}
+            <span className="font-display font-extrabold text-xs uppercase tracking-[0.12em] whitespace-nowrap">
+              {activeMallEvent.title}
+            </span>
+            <span className="text-white/25 text-xs hidden sm:inline" aria-hidden="true">
+              ·
+            </span>
+            <span className="text-[11px] text-slate-200/90 truncate hidden sm:inline max-w-[280px]">
+              {activeMallEvent.detail}
+            </span>
+            <span className="font-mono-num text-[11px] font-bold px-1.5 py-0.5 rounded bg-black/45 border border-white/15 shrink-0">
+              {Math.max(1, Math.ceil(activeMallEvent.remaining))}s
+            </span>
           </div>
         </div>
       )}
+
+      {/* Pointer Lock Hint */}
+      {!isPointerLocked &&
+        !modalOpen &&
+        !toast &&
+        !playerDowned &&
+        !extractionActive &&
+        !activeMallEvent && (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 pointer-events-none">
+            <div className="px-3 py-1 rounded-full tactical-hud text-[10.5px] font-mono-num text-slate-300 whitespace-nowrap">
+              Click viewport to lock aim (or Right-Drag) · [F] Light · [T] Ally / Survivors · [P] Pause
+            </div>
+          </div>
+        )}
 
       {/* Transient Event Toast (loot, heal, squad, warnings — never damage hit spam) */}
       {toast && (
         <div
           className={`absolute left-1/2 -translate-x-1/2 pointer-events-none ${
-            extractionActive ? 'top-[104px]' : 'top-14'
+            extractionActive || activeMallEvent ? 'top-[104px]' : 'top-14'
           }`}
         >
           <div
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border shadow-lg whitespace-nowrap ${
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium border shadow-[0_8px_22px_rgba(0,0,0,0.45)] whitespace-nowrap ${
               toast.tone === 'warn'
-                ? 'bg-[#2A0E12]/94 border-red-500/50 text-red-100'
+                ? 'bg-[#2A0E12]/94 border-red-500/55 text-red-100'
                 : toast.tone === 'loot'
-                  ? 'bg-[#261B0A]/94 border-amber-400/50 text-amber-100'
+                  ? 'bg-[#171614]/92 border-amber-400/45 text-amber-100'
                   : toast.tone === 'heal'
                     ? 'bg-[#09241B]/94 border-emerald-400/50 text-emerald-100'
-                    : 'tactical-hud text-slate-100'
+                    : 'bg-[#0E1116]/92 border-white/16 text-slate-100'
             }`}
           >
-            {toast.text}
+            {toast.tone === 'loot' && <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+            <span>{toast.text}</span>
           </div>
         </div>
       )}
@@ -914,25 +1077,44 @@ export function GameHUD() {
         </div>
       ))}
 
-      {/* BOTTOM-LEFT: Frameless Player Vitals + 3D Square Quick Keycaps */}
-      <div className="absolute bottom-4 left-4 flex items-end gap-3 pointer-events-auto">
+      {/* BOTTOM-LEFT: Clean Frameless Player Vitals + Square Quick Keycaps (zero blur) */}
+      <div
+        className="absolute bottom-0 left-0 pt-10 pr-10 pb-4 pl-4 flex items-end gap-3 pointer-events-none"
+        style={{
+          background:
+            'radial-gradient(ellipse at bottom left, rgba(8, 11, 16, 0.72) 0%, rgba(8, 11, 16, 0.34) 55%, transparent 78%)',
+        }}
+      >
         {/* Frameless Horizontal Bars Column */}
-        <div className="w-56 flex flex-col gap-2">
-          {/* Archetype + Revive Kits Header Line */}
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-display font-extrabold text-sm uppercase tracking-wider text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
-              <span
-                className="w-2.5 h-2.5 rounded-sm shrink-0"
-                style={{ backgroundColor: arch.accentColor }}
+        <div className="w-[232px] flex flex-col gap-2 pointer-events-auto">
+          {/* Archetype + Large HP Readout Header Line */}
+          <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/14">
+            <span className="inline-flex items-center gap-1.5 font-display font-extrabold text-base uppercase tracking-wider text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] leading-none">
+              <Shield
+                className="w-3.5 h-3.5 shrink-0"
+                style={{ color: arch.accentColor, fill: arch.accentColor }}
               />
               {arch.name}
             </span>
-            <span
-              className="inline-flex items-center gap-1 font-mono-num text-[11px] font-bold text-emerald-400 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]"
-              title="Shared Pharmacy Revive Kits"
-            >
-              <Cross className="w-3 h-3" />+{reviveKitCount} Kit{reviveKitCount === 1 ? '' : 's'}
-            </span>
+            <div className="flex items-center gap-2">
+              {reviveKitCount > 0 && (
+                <span
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 font-mono-num text-[10px] font-bold text-emerald-300"
+                  title="Shared Pharmacy Revive Kits"
+                >
+                  <Cross className="w-2.5 h-2.5" />
+                  {reviveKitCount}
+                </span>
+              )}
+              <span
+                className={`font-mono-num text-sm font-bold leading-none drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] ${
+                  isCriticalHp ? 'text-red-400' : 'text-emerald-400'
+                }`}
+              >
+                {Math.ceil(hp)}
+                <span className="text-slate-400 font-normal text-xs"> / {maxHp}</span>
+              </span>
+            </div>
           </div>
 
           {/* Active Weight / Dragging Status Strip */}
@@ -951,106 +1133,87 @@ export function GameHUD() {
             </div>
           )}
 
-          {/* Health Bar (Frameless with Glowing End-Cap) */}
+          {/* Health Bar */}
           <div className="flex flex-col gap-0.5">
             <div className="flex items-baseline justify-between">
-              <span className="font-display font-bold text-[11px] uppercase tracking-[0.12em] text-slate-200 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
+              <span className="font-display font-bold text-[10.5px] uppercase tracking-[0.12em] text-slate-300">
                 Health
               </span>
               <span
-                className={`font-mono-num text-xs font-bold drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] ${
-                  isCriticalHp ? 'text-red-400' : 'text-emerald-400'
+                className={`font-mono-num text-[10.5px] font-semibold ${
+                  isCriticalHp ? 'text-red-400' : 'text-emerald-300'
                 }`}
               >
-                {Math.ceil(hp)}
-                <span className="text-slate-400 font-normal">/{maxHp}</span>
+                {Math.ceil(hp)} / {maxHp}
               </span>
             </div>
-            <div className="w-full h-2.5 bg-[#0E1116]/78 rounded-sm border border-white/12 overflow-hidden">
+            <div className="w-full h-2 bg-black/55 rounded-full overflow-hidden border border-white/10">
               <div
-                className={`relative h-full transition-all duration-100 ${
-                  isCriticalHp ? 'bg-red-500' : 'bg-emerald-500'
+                className={`h-full rounded-full transition-all duration-100 ${
+                  isCriticalHp ? 'bg-red-500' : 'bg-emerald-400'
                 }`}
                 style={{ width: `${hpPct}%` }}
-              >
-                {hpPct > 2 && (
-                  <span
-                    className={`absolute right-0 top-0 bottom-0 w-1 ${
-                      isCriticalHp
-                        ? 'bg-red-200 shadow-[0_0_8px_#EF4444]'
-                        : 'bg-emerald-200 shadow-[0_0_8px_#10B981]'
-                    }`}
-                  />
-                )}
-              </div>
+              />
             </div>
           </div>
 
           {/* Stamina Bar */}
           <div className="flex flex-col gap-0.5">
             <div className="flex items-baseline justify-between">
-              <span className="font-display font-bold text-[10.5px] uppercase tracking-[0.12em] text-slate-300 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
+              <span className="font-display font-bold text-[10px] uppercase tracking-[0.12em] text-slate-300">
                 Stamina
               </span>
-              <span className="font-mono-num text-[11px] font-bold text-amber-300 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-                {Math.round(stamina)}
+              <span className="font-mono-num text-[10.5px] font-semibold text-amber-300">
+                {Math.round(stamina)} / 100
               </span>
             </div>
-            <div className="w-full h-1.5 bg-[#0E1116]/78 rounded-sm border border-white/10 overflow-hidden">
+            <div className="w-full h-1.5 bg-black/55 rounded-full overflow-hidden">
               <div
-                className="relative h-full bg-amber-400"
+                className="h-full rounded-full bg-amber-400"
                 style={{ width: `${staminaPct}%` }}
-              >
-                {staminaPct > 2 && (
-                  <span className="absolute right-0 top-0 bottom-0 w-1 bg-amber-100 shadow-[0_0_7px_#F59E0B]" />
-                )}
-              </div>
+              />
             </div>
           </div>
 
           {/* Hunger Bar */}
           <div className="flex flex-col gap-0.5">
             <div className="flex items-baseline justify-between">
-              <span className="font-display font-bold text-[10.5px] uppercase tracking-[0.12em] text-slate-300 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
+              <span className="font-display font-bold text-[10px] uppercase tracking-[0.12em] text-slate-300">
                 Hunger
               </span>
-              <span className="font-mono-num text-[11px] font-bold text-orange-300 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-                {Math.round(hunger)}
+              <span className="font-mono-num text-[10.5px] font-semibold text-amber-200">
+                {Math.round(hunger)} / 100
               </span>
             </div>
-            <div className="w-full h-1.5 bg-[#0E1116]/78 rounded-sm border border-white/10 overflow-hidden">
+            <div className="w-full h-1.5 bg-black/55 rounded-full overflow-hidden">
               <div
-                className="relative h-full bg-orange-400"
+                className="h-full rounded-full bg-orange-400"
                 style={{ width: `${hungerPct}%` }}
-              >
-                {hungerPct > 2 && (
-                  <span className="absolute right-0 top-0 bottom-0 w-1 bg-orange-100 shadow-[0_0_7px_#FB923C]" />
-                )}
-              </div>
+              />
             </div>
           </div>
         </div>
 
-        {/* 3D Square Tactile Keycap Buttons: [F] Food, [Q] Heal, [X] Taunt */}
-        <div className="flex items-end gap-1.5">
+        {/* Tactile Square Keycap Buttons: [Z] Food, [Q] Heal, [C] Lure, [B] Trap, [X] Taunt */}
+        <div className="flex items-end gap-1.5 pointer-events-auto">
           <button
             type="button"
             disabled={foodCount <= 0 || playerDowned}
             onClick={() => {
               if (consumeFood()) playLootChime();
             }}
-            title="Eat Food Ration [F]"
-            className={`relative w-12 h-12 rounded-lg tactical-keycap flex flex-col items-center justify-center transition-colors ${
+            title="Eat Food Ration [Z]"
+            className={`relative w-11 h-12 rounded-lg bg-[#0E1116]/90 border border-white/16 shadow-[0_4px_12px_rgba(0,0,0,0.45)] flex flex-col items-center justify-center transition-colors ${
               foodCount > 0 && !playerDowned
-                ? 'hover:border-amber-400/50 cursor-pointer'
+                ? 'hover:border-amber-400/60 cursor-pointer'
                 : 'opacity-45 cursor-not-allowed'
             }`}
           >
-            <span className="absolute top-1 left-1.5 font-mono-num text-[9.5px] font-bold text-slate-400">
-              F
+            <span className="absolute top-0.5 left-1 font-mono-num text-[9px] font-bold text-slate-400">
+              Z
             </span>
             <Utensils className="w-4 h-4 text-orange-400 mt-1" />
-            <span className="font-mono-num text-[10.5px] font-bold text-white leading-none mt-0.5">
+            <span className="font-mono-num text-[10.5px] font-bold text-white leading-none mt-1">
               {foodCount}
             </span>
           </button>
@@ -1071,15 +1234,15 @@ export function GameHUD() {
                     ? `Use Trauma Medkit (+75 HP) [Q] · ${medkitCount} Medkit, ${bandageCount} Bandage`
                     : `Apply Bandage (+35 HP) [Q] · Auto-uses Medkit under 45 HP (${medkitCount} Medkit)`
                 }
-                className={`relative w-12 h-12 rounded-lg tactical-keycap flex flex-col items-center justify-center transition-colors ${
+                className={`relative w-11 h-12 rounded-lg bg-[#0E1116]/90 border shadow-[0_4px_12px_rgba(0,0,0,0.45)] flex flex-col items-center justify-center transition-colors ${
                   canHeal
                     ? willUseMedkit
-                      ? 'border-emerald-400/70 hover:border-emerald-300 cursor-pointer'
-                      : 'hover:border-emerald-400/50 cursor-pointer'
-                    : 'opacity-45 cursor-not-allowed'
+                      ? 'border-emerald-400/75 hover:border-emerald-300 cursor-pointer'
+                      : 'border-white/16 hover:border-emerald-400/55 cursor-pointer'
+                    : 'border-white/12 opacity-45 cursor-not-allowed'
                 }`}
               >
-                <span className="absolute top-1 left-1.5 font-mono-num text-[9.5px] font-bold text-slate-400">
+                <span className="absolute top-0.5 left-1 font-mono-num text-[9px] font-bold text-slate-400">
                   Q
                 </span>
                 {willUseMedkit ? (
@@ -1087,7 +1250,7 @@ export function GameHUD() {
                 ) : (
                   <Bandage className="w-4 h-4 text-emerald-400 mt-1" />
                 )}
-                <span className="font-mono-num text-[10.5px] font-bold text-white leading-none mt-0.5">
+                <span className="font-mono-num text-[10.5px] font-bold text-white leading-none mt-1">
                   {totalHeals}
                 </span>
               </button>
@@ -1102,18 +1265,42 @@ export function GameHUD() {
                 window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyC' }));
               }}
               title="Throw Noisemaker Lure (6s distraction) [C]"
-              className={`relative w-12 h-12 rounded-lg tactical-keycap flex flex-col items-center justify-center transition-colors ${
+              className={`relative w-11 h-12 rounded-lg bg-[#0E1116]/90 border shadow-[0_4px_12px_rgba(0,0,0,0.45)] flex flex-col items-center justify-center transition-colors ${
                 !playerDowned
                   ? 'border-amber-400/55 hover:border-amber-300 cursor-pointer'
-                  : 'opacity-45 cursor-not-allowed'
+                  : 'border-white/12 opacity-45 cursor-not-allowed'
               }`}
             >
-              <span className="absolute top-1 left-1.5 font-mono-num text-[9.5px] font-bold text-amber-400">
+              <span className="absolute top-0.5 left-1 font-mono-num text-[9px] font-bold text-amber-400">
                 C
               </span>
               <BellRing className="w-4 h-4 text-amber-400 mt-1" />
-              <span className="font-mono-num text-[10.5px] font-bold text-amber-200 leading-none mt-0.5">
+              <span className="font-mono-num text-[10.5px] font-bold text-amber-200 leading-none mt-1">
                 {noisemakerCount}
+              </span>
+            </button>
+          )}
+
+          {spikeTrapCount > 0 && (
+            <button
+              type="button"
+              disabled={playerDowned}
+              onClick={() => {
+                window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyB' }));
+              }}
+              title="Place Floor Spike Trap (45 DMG + Slow, 3 charges) [B]"
+              className={`relative w-11 h-12 rounded-lg bg-[#0E1116]/90 border shadow-[0_4px_12px_rgba(0,0,0,0.45)] flex flex-col items-center justify-center transition-colors ${
+                !playerDowned
+                  ? 'border-red-400/55 hover:border-red-300 cursor-pointer'
+                  : 'border-white/12 opacity-45 cursor-not-allowed'
+              }`}
+            >
+              <span className="absolute top-0.5 left-1 font-mono-num text-[9px] font-bold text-red-400">
+                B
+              </span>
+              <ShieldAlert className="w-4 h-4 text-red-400 mt-1" />
+              <span className="font-mono-num text-[10.5px] font-bold text-red-200 leading-none mt-1">
+                {spikeTrapCount}
               </span>
             </button>
           )}
@@ -1126,17 +1313,17 @@ export function GameHUD() {
                 window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyX' }));
               }}
               title="Runner Taunt Shout [X]"
-              className={`relative w-12 h-12 rounded-lg tactical-keycap flex flex-col items-center justify-center transition-colors ${
+              className={`relative w-11 h-12 rounded-lg bg-[#0E1116]/90 border border-white/16 shadow-[0_4px_12px_rgba(0,0,0,0.45)] flex flex-col items-center justify-center transition-colors ${
                 tauntCooldown <= 0.05 && !playerDowned
                   ? 'hover:border-cyan-400/60 cursor-pointer'
                   : 'opacity-55 cursor-not-allowed'
               }`}
             >
-              <span className="absolute top-1 left-1.5 font-mono-num text-[9.5px] font-bold text-slate-400">
+              <span className="absolute top-0.5 left-1 font-mono-num text-[9px] font-bold text-slate-400">
                 X
               </span>
               <Megaphone className="w-4 h-4 text-cyan-400 mt-1" />
-              <span className="font-mono-num text-[9.5px] font-bold text-cyan-200 leading-none mt-0.5">
+              <span className="font-mono-num text-[9.5px] font-bold text-cyan-200 leading-none mt-1">
                 {tauntCooldown > 0.05 ? `${tauntCooldown.toFixed(0)}s` : 'RDY'}
               </span>
             </button>
@@ -1144,8 +1331,8 @@ export function GameHUD() {
         </div>
       </div>
 
-      {/* BOTTOM-CENTER: Compact Squad Command Strip [4-7] */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 hidden lg:flex items-center gap-1 p-1 rounded-xl tactical-hud shadow-[0_6px_20px_rgba(0,0,0,0.45)] pointer-events-auto">
+      {/* BOTTOM-CENTER: Sleek Pill Squad Command Dock [4-7] (zero blur) */}
+      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 hidden lg:flex items-center gap-1 p-1 rounded-full bg-[#0E1116]/92 border border-white/14 shadow-[0_8px_24px_rgba(0,0,0,0.5)] pointer-events-auto">
         {squadOrders.map((order) => {
           const isActive = squadCommand === order.id;
           return (
@@ -1153,18 +1340,18 @@ export function GameHUD() {
               key={order.id}
               type="button"
               onClick={() => issueSquadCommand(order.id)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-display font-bold uppercase tracking-wider whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-display font-extrabold uppercase tracking-wider whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 isActive
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'bg-white/4 hover:bg-white/10 text-slate-200 border border-white/8'
+                  ? 'bg-gradient-to-b from-[#FBBF24] to-[#D97706] text-slate-950 shadow-[0_0_12px_rgba(245,158,11,0.3)]'
+                  : 'text-slate-300 hover:text-white hover:bg-white/[0.06]'
               }`}
             >
               <span
                 className={`font-mono-num text-[10.5px] font-bold ${
-                  isActive ? 'text-slate-950' : 'text-amber-400'
+                  isActive ? 'text-slate-950' : 'text-slate-400'
                 }`}
               >
-                {order.keyLabel}
+                [{order.keyLabel}]
               </span>
               <span>{order.label}</span>
             </button>
@@ -1172,11 +1359,11 @@ export function GameHUD() {
         })}
       </div>
 
-      {/* BOTTOM-RIGHT: Pulsing Noise/Aggro + 3-Slot Weapon Hotbar + Collapsed [H] Controls */}
-      <div className="absolute bottom-4 right-4 flex flex-col items-end gap-1.5 pointer-events-auto w-[348px] max-w-[92vw]">
+      {/* BOTTOM-RIGHT: Stealth/Noise Bar + 3-Slot Weapon Hotbar + Utility Row (zero blur) */}
+      <div className="absolute bottom-4 right-4 flex flex-col items-end gap-1.5 pointer-events-auto w-[360px] max-w-[92vw]">
         {/* Expandable Controls Cheat-Sheet Popover (expands upward ONLY when [H] is active) */}
         {showControlsLegend && (
-          <div className="w-full p-3 rounded-xl tactical-hud shadow-2xl text-[11px] text-slate-300 grid grid-cols-2 gap-x-3 gap-y-1.5">
+          <div className="w-full p-3 rounded-xl bg-[#0E1116]/94 border border-white/14 shadow-2xl text-[11px] text-slate-300 grid grid-cols-2 gap-x-3 gap-y-1.5">
             <div className="col-span-2 flex items-center justify-between pb-1.5 mb-0.5 border-b border-white/10">
               <span className="font-display font-bold uppercase tracking-wider text-xs text-amber-400">
                 Tactical Keybinds
@@ -1212,25 +1399,31 @@ export function GameHUD() {
               <span className="font-mono-num text-white font-semibold">1–3</span> Weapons
             </div>
             <div>
-              <span className="font-mono-num text-white font-semibold">F/Q</span> Food/Heal ·{' '}
-              <span className="font-mono-num text-amber-300 font-semibold">C</span> Lure ·{' '}
-              <span className="font-mono-num text-amber-300 font-semibold">P/~</span> Menu
+              <span className="font-mono-num text-white font-semibold">Z/Q</span> Food/Heal ·{' '}
+              <span className="font-mono-num text-amber-300 font-semibold">C</span> Lure
+            </div>
+            <div>
+              <span className="font-mono-num text-amber-300 font-semibold">F/L</span> Light ·{' '}
+              <span className="font-mono-num text-red-300 font-semibold">B</span> Spike Trap
+            </div>
+            <div>
+              <span className="font-mono-num text-amber-300 font-semibold">P/~</span> Pause &amp; Audio
             </div>
           </div>
         )}
 
-        {/* Pulsing Noise & Aggro Meter */}
+        {/* Noise & Aggro Profile Bar */}
         <div
-          className={`w-full px-3 py-1.5 rounded-lg tactical-hud flex items-center justify-between gap-2.5 ${
-            isAlerted ? 'border-red-500/50' : ''
+          className={`w-full px-3 py-1.5 rounded-lg bg-[#0E1116]/90 border flex items-center justify-between gap-2.5 ${
+            isAlerted ? 'border-red-500/60' : 'border-white/14'
           }`}
         >
           <div className="flex items-center gap-2 min-w-0">
-            <Flame
-              className={`w-3.5 h-3.5 shrink-0 ${
-                isAlerted ? 'text-red-400 aggro-pulse-anim' : 'text-slate-400'
-              }`}
-            />
+            {isAlerted ? (
+              <Flame className="w-3.5 h-3.5 text-red-400 aggro-pulse-anim shrink-0" />
+            ) : (
+              <Volume1 className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+            )}
             <span className="font-display font-bold text-xs uppercase tracking-wider text-white truncate">
               {activeAggroCount > 0
                 ? `${activeAggroCount} Hostile${activeAggroCount > 1 ? 's' : ''} Alerted`
@@ -1244,22 +1437,22 @@ export function GameHUD() {
             )}
           </div>
 
-          <div className="w-24 h-1.5 bg-black/65 rounded-full overflow-hidden shrink-0 border border-white/10">
+          <div className="w-28 h-1.5 bg-black/65 rounded-full overflow-hidden shrink-0 border border-white/10">
             <div
-              className={`h-full transition-all duration-100 ${
+              className={`h-full rounded-full transition-all duration-100 ${
                 noiseLevel > 60
                   ? 'bg-red-500'
                   : noiseLevel > 25
                     ? 'bg-amber-400'
                     : 'bg-emerald-400'
               }`}
-              style={{ width: `${Math.max(4, Math.min(100, noiseLevel))}%` }}
+              style={{ width: `${Math.max(8, Math.min(100, noiseLevel))}%` }}
             />
           </div>
         </div>
 
         {/* 3-Slot Weapon Hotbar */}
-        <div className="grid grid-cols-3 gap-1.5 w-full">
+        <div className="grid grid-cols-3 gap-2 w-full">
           {([0, 1, 2] as const).map((idx) => {
             const inst = slots[idx];
             const def = inst ? WEAPONS[inst.id] : null;
@@ -1274,34 +1467,34 @@ export function GameHUD() {
                 key={idx}
                 type="button"
                 onClick={() => setActiveSlot(idx)}
-                className={`flex flex-col justify-between text-left p-2 rounded-lg border transition-colors min-h-[68px] cursor-pointer ${
+                className={`flex flex-col justify-between text-left px-2.5 py-2 rounded-lg border transition-colors min-h-[76px] cursor-pointer ${
                   isSelected
-                    ? 'bg-[#171B24]/95 border-amber-400 shadow-[0_0_0_1px_rgba(245,158,11,0.45)]'
+                    ? 'bg-gradient-to-b from-amber-500/18 via-[#151923]/95 to-[#0E1116]/96 border-amber-400 shadow-[0_0_16px_rgba(245,158,11,0.22)]'
                     : isEmpty
-                      ? 'tactical-hud opacity-55 hover:opacity-80'
-                      : 'tactical-hud hover:border-white/25'
+                      ? 'bg-[#0E1116]/72 border-white/10 hover:border-white/20'
+                      : 'bg-[#0E1116]/88 border-white/14 hover:border-white/28'
                 }`}
               >
-                <div className="flex items-center justify-between w-full">
+                <div className="flex items-start justify-between w-full gap-1">
                   <span
-                    className={`font-mono-num text-[10.5px] font-bold ${
+                    className={`font-mono-num text-[10.5px] font-bold leading-none ${
                       isSelected ? 'text-amber-400' : 'text-slate-500'
                     }`}
                   >
                     [{idx + 1}]
                   </span>
-                  {def && (
-                    <span className="text-[9.5px] font-mono-num text-slate-400">{slotSpd}%</span>
-                  )}
+                  {def && <HotbarWeaponSilhouette kind={def.kind} />}
                 </div>
 
                 {def && inst ? (
                   <>
-                    <div className="font-display font-bold text-[13px] uppercase tracking-wide text-white truncate mt-0.5 leading-tight">
+                    <div className="font-display font-extrabold text-[14px] uppercase tracking-wide text-white truncate mt-1 leading-none">
                       {getWeaponShortName(inst)}
                     </div>
-                    <div className="flex items-center justify-between text-[10.5px] font-mono-num mt-0.5">
-                      <span className="text-slate-400 text-[9.5px]">{def.weightClass}</span>
+                    <div className="flex items-center justify-between text-[10px] font-mono-num mt-1">
+                      <span className="text-slate-400 truncate">
+                        {def.weightClass} · {slotSpd}%
+                      </span>
                       <span
                         className={
                           def.kind === 'ranged' && inst.ammo === 0
@@ -1314,22 +1507,42 @@ export function GameHUD() {
                     </div>
                   </>
                 ) : (
-                  <div className="text-[10.5px] font-mono-num text-slate-500 mt-2">EMPTY</div>
+                  <div className="w-full text-center font-display font-bold text-xs uppercase tracking-widest text-slate-500 my-auto pb-2">
+                    EMPTY
+                  </div>
                 )}
               </button>
             );
           })}
         </div>
 
-        {/* Compact Utility Row: Backpack [Tab], Camera [V], Controls Toggle [H] */}
-        <div className="flex items-center justify-end gap-1.5 w-full">
+        {/* Compact Utility Row: Light [F], Backpack [Tab], Camera [V], Controls Toggle [H] */}
+        <div className="flex items-center justify-end gap-1.5 w-full flex-wrap">
+          <button
+            type="button"
+            onClick={() => {
+              const nextOn = !flashlightOn;
+              toggleFlashlight();
+              playFlashlightClick(nextOn);
+            }}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[10.5px] font-mono-num font-semibold cursor-pointer transition-colors ${
+              flashlightOn
+                ? 'bg-amber-500/16 border-amber-400/65 text-amber-300'
+                : 'bg-[#0E1116]/90 border-white/14 text-slate-300 hover:text-white hover:border-white/28'
+            }`}
+            title="Toggle Tactical Flashlight ([F] or [L] — works Day or Night)"
+          >
+            <Flashlight className={`w-3 h-3 ${flashlightOn ? 'text-amber-300' : 'text-slate-400'}`} />
+            <span>[F] {flashlightOn ? 'ON' : 'OFF'}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => toggleInventory()}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md tactical-hud text-[10.5px] font-mono-num font-semibold cursor-pointer transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E1116]/90 border text-[10.5px] font-mono-num font-semibold cursor-pointer transition-colors ${
               backpackCount >= maxBackpackSlots
-                ? 'border-amber-400/50 text-amber-300'
-                : 'text-slate-300 hover:text-white hover:border-white/25'
+                ? 'border-amber-400/55 text-amber-300'
+                : 'border-white/14 text-slate-200 hover:text-white hover:border-white/28'
             }`}
             title="Open Backpack Inventory (Tab or I)"
           >
@@ -1342,7 +1555,7 @@ export function GameHUD() {
           <button
             type="button"
             onClick={() => toggleCameraMode()}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md tactical-hud text-[10.5px] font-mono-num font-semibold text-slate-300 hover:text-white hover:border-white/25 cursor-pointer transition-colors"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E1116]/90 border border-white/14 text-[10.5px] font-mono-num font-semibold text-slate-200 hover:text-white hover:border-white/28 cursor-pointer transition-colors"
             title="Toggle First / Third Person (V)"
           >
             <Eye className="w-3 h-3 text-amber-400" />
@@ -1352,15 +1565,15 @@ export function GameHUD() {
           <button
             type="button"
             onClick={toggleControlsLegend}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md tactical-hud text-[10.5px] font-mono-num font-semibold cursor-pointer transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E1116]/90 border text-[10.5px] font-mono-num font-semibold cursor-pointer transition-colors ${
               showControlsLegend
-                ? 'border-amber-400/60 text-amber-300'
-                : 'text-slate-300 hover:text-white hover:border-white/25'
+                ? 'border-amber-400/65 text-amber-300'
+                : 'border-white/14 text-slate-200 hover:text-white hover:border-white/28'
             }`}
             title="Toggle Controls Reference (H)"
           >
             <Keyboard className="w-3 h-3 text-amber-400" />
-            <span>[H] Controls</span>
+            <span>[H] Keys</span>
           </button>
         </div>
       </div>

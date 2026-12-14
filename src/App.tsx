@@ -1,4 +1,4 @@
-import { Component, useMemo, useState, type ReactNode } from 'react';
+import { Component, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Canvas } from '@react-three/fiber';
 import * as THREE from 'three';
 import { MallWorld } from './scene/MallWorld';
@@ -12,6 +12,8 @@ import { SettingsPauseModal } from './components/SettingsPauseModal';
 import { TacticalMapModal } from './components/TacticalMapModal';
 import { DebriefModal } from './components/DebriefModal';
 import { useGameStore } from './store/useGameStore';
+import { syncAudioVolume, unlockAudio } from './audio/sfx';
+import { startMusicEngine, updateMusicEngine } from './audio/musicEngine';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -46,24 +48,61 @@ const STATIC_GL_CONFIG = {
   antialias: true,
   powerPreference: 'high-performance' as const,
   toneMapping: THREE.ACESFilmicToneMapping,
-  toneMappingExposure: 1.08,
+  toneMappingExposure: 1.15,
 };
 
 export default function App() {
   const isSoftwareGl = useMemo(() => detectSoftwareWebGL(), []);
   const gfxMode = useGameStore((s) => s.gfxMode);
+  const status = useGameStore((s) => s.status);
+  const phase = useGameStore((s) => s.phase);
+  const isSettingsOpen = useGameStore((s) => s.isSettingsOpen);
+  const activeAggroCount = useGameStore((s) => s.activeAggroCount);
+  const extractionActive = useGameStore((s) => s.extractionActive);
+  const activeMallEvent = useGameStore((s) => s.activeMallEvent);
+  const hp = useGameStore((s) => s.hp);
+  const maxHp = useGameStore((s) => s.maxHp);
   const [contextLost, setContextLost] = useState(false);
   const [canvasKey, setCanvasKey] = useState(0);
 
-  // Instant runtime DPR scaling without destroying or recreating WebGL context
+  // Unlock Web Audio & start adaptive horror ambience on the first user gesture
+  useEffect(() => {
+    const onFirstGesture = () => {
+      unlockAudio();
+      syncAudioVolume();
+      startMusicEngine();
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { once: true });
+    window.addEventListener('keydown', onFirstGesture, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture);
+      window.removeEventListener('keydown', onFirstGesture);
+    };
+  }, []);
+
+  // Keep adaptive horror soundtrack synced with Title, Day/Night, Pause, Combat & Events
+  useEffect(() => {
+    updateMusicEngine({
+      status,
+      phase,
+      isPaused: isSettingsOpen,
+      aggroCount: activeAggroCount,
+      extractionActive,
+      powerOutage: activeMallEvent?.kind === 'power_outage',
+      lockdownSurge: activeMallEvent?.kind === 'lockdown_surge',
+      hpRatio: maxHp > 0 ? hp / maxHp : 1,
+    });
+  }, [status, phase, isSettingsOpen, activeAggroCount, extractionActive, activeMallEvent, hp, maxHp]);
+
+  // Strict runtime DPR caps (1.0 POTATO / 1.15 BALANCED / Auto 1.0-1.35 NORMAL) — zero WebGL context reset
   const nativeDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 2 : 2;
   const targetDpr = isSoftwareGl
-    ? 1
+    ? 1.0
     : gfxMode === 'potato'
       ? 1.0
       : gfxMode === 'balanced'
-        ? 1.5
-        : Math.min(nativeDpr, 2);
+        ? Math.min(nativeDpr, 1.15)
+        : Math.min(nativeDpr, 1.35);
 
   const handleReloadMall = () => {
     setContextLost(false);
@@ -78,12 +117,14 @@ export default function App() {
       <SceneErrorBoundary>
         <div key={canvasKey} className="w-full h-full">
           <Canvas
-            shadows={false}
+            shadows={isSoftwareGl ? false : 'soft'}
             dpr={targetDpr}
             camera={{ fov: 62, near: 0.05, far: 210, position: [0, 8, 12] }}
             gl={STATIC_GL_CONFIG}
             onCreated={({ gl }) => {
               gl.outputColorSpace = THREE.SRGBColorSpace;
+              gl.shadowMap.enabled = !isSoftwareGl && useGameStore.getState().gfxMode !== 'potato';
+              gl.shadowMap.type = THREE.PCFSoftShadowMap;
               setContextLost(false);
               const dom = gl.domElement;
               const onLost = (e: Event) => {
